@@ -109,7 +109,7 @@ HTTP_MAX_RETRIES: int = _env_int("F1_HTTP_MAX_RETRIES", 6)
 JOLPICA_BASE_URL: str = _env_str(
     "JOLPICA_BASE_URL", "https://api.jolpi.ca/ergast/f1"
 ).rstrip("/")
-JOLPICA_MIN_INTERVAL_S: float = _env_float("JOLPICA_MIN_INTERVAL_S", 0.4)
+JOLPICA_MIN_INTERVAL_S: float = _env_float("JOLPICA_MIN_INTERVAL_S", 0.26)
 JOLPICA_BACKOFF_BASE_S: float = _env_float("JOLPICA_BACKOFF_BASE_S", 2.0)
 JOLPICA_PAGE_LIMIT: int = 100
 # Completed seasons are cached forever; the current season is refreshed.

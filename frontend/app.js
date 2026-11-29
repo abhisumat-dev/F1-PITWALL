@@ -70,6 +70,51 @@
     return resolveApiBase();
   }
 
+  /**
+   * Resilient JSON GET: per-attempt timeout, automatic retries with backoff, and a
+   * stale-while-error copy in localStorage so a brief backend hiccup never blanks the UI.
+   * Resolves to `null` only when the network failed AND no earlier copy exists.
+   */
+  async function fetchJsonResilient(url, { retries = 2, timeoutMs = 20000, cacheKey = null } = {}) {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+      try {
+        const r = await fetch(url, ctrl ? { signal: ctrl.signal } : undefined);
+        if (timer) clearTimeout(timer);
+        if (r.ok) {
+          const data = await r.json();
+          if (cacheKey) {
+            try { localStorage.setItem(`f1pw_cache_${cacheKey}`, JSON.stringify({ at: Date.now(), data })); } catch (_) {}
+          }
+          return { data, stale: false };
+        }
+        lastErr = new Error(`HTTP ${r.status}`);
+        if (r.status >= 400 && r.status < 500 && r.status !== 429) break;
+      } catch (e) {
+        if (timer) clearTimeout(timer);
+        lastErr = e;
+      }
+      if (attempt < retries) await new Promise((res) => setTimeout(res, 700 * (attempt + 1)));
+    }
+    if (cacheKey) {
+      try {
+        const raw = localStorage.getItem(`f1pw_cache_${cacheKey}`);
+        if (raw) return { data: JSON.parse(raw).data, stale: true };
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /** Fire-and-forget wake-up so a sleeping free-tier backend is already warm when needed. */
+  function warmBackends() {
+    const targets = new Set([state.apiBase, state.liveBase].filter(Boolean));
+    targets.forEach((base) => {
+      fetch(`${base}/api/health`, { cache: "no-store" }).catch(() => {});
+    });
+  }
+
   function toWsUrl(httpBase) {
     return httpBase.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:") + "/ws/live";
   }
@@ -480,9 +525,9 @@
       const box = $("past-races-list");
       box.innerHTML = `<div class="empty-state">Loading ${year} calendar...</div>`;
       try {
-        const r = await fetch(`${state.apiBase}/api/sessions?year=${year}`);
-        if (!r.ok) throw new Error("fetch failed");
-        const data = await r.json();
+        const got = await fetchJsonResilient(`${state.apiBase}/api/sessions?year=${year}`, { cacheKey: `sessions_${year}` });
+        if (!got) throw new Error("fetch failed");
+        const data = got.data;
         const sessions = (data.sessions || []).slice().reverse();
         if (!sessions.length) {
           box.innerHTML = `<div class="empty-state">No race sessions found for ${year}.</div>`;
@@ -505,7 +550,7 @@
               </div>`;
           }
           return `
-            <a href="live.html?view=results&year=${year}&round=${encodeURIComponent(s.round)}&session_key=${encodeURIComponent(s.session_key)}" class="race-launch-row">
+            <a href="live.html?view=results&year=${year}&round=${encodeURIComponent(s.round)}${s.session_key ? `&session_key=${encodeURIComponent(s.session_key)}` : ""}" class="race-launch-row">
               <div class="race-launch-left">
                 <span class="race-round-badge">${rLabel}</span>
                 <div class="drv-text">
@@ -517,7 +562,9 @@
             </a>`;
         }).join("");
       } catch (_) {
-        box.innerHTML = `<div class="empty-state">Connect to backend server to load ${year} calendar.</div>`;
+        box.innerHTML = `<div class="empty-state">Server is waking up or busy. <button type="button" class="link-reset-btn" data-retry-races>Retry</button></div>`;
+        const rb = box.querySelector("[data-retry-races]");
+        if (rb) rb.addEventListener("click", () => loadSeasonRaces(year));
       }
     };
 
@@ -526,9 +573,9 @@
       loadSeasonRaces($("season-replay-year").value);
 
       try {
-        const r = await fetch(`${state.apiBase}/api/standings`);
-        if (r.ok) {
-          const data = await r.json();
+        const got = await fetchJsonResilient(`${state.apiBase}/api/standings`, { cacheKey: "standings" });
+        if (got) {
+          const data = got.data;
           $("wdc-meta").textContent = data.after_round ? `${data.season} · After R${data.after_round}` : `${data.season}`;
           const drivers = data.drivers || [];
           const maxPts = Math.max(1, Number((drivers[0] && drivers[0].points) || 1));
@@ -574,9 +621,9 @@
       } catch (_) {}
 
       try {
-        const r = await fetch(`${state.apiBase}/api/next-race`);
-        if (r.ok) {
-          const nr = await r.json();
+        const got = await fetchJsonResilient(`${state.apiBase}/api/next-race`, { cacheKey: "next_race" });
+        if (got) {
+          const nr = got.data;
           $("next-race-title").textContent = `Next Race · ${nr.grand_prix || "Grand Prix"}`;
           $("next-race-countdown").textContent = (nr.countdown && nr.countdown.label) || `ROUND ${nr.round || "--"}`;
           $("session-pill-text").textContent = `ROUND ${nr.round || "--"} · ${(nr.grand_prix || "").toUpperCase()}`;
@@ -1395,9 +1442,9 @@
     const loadSessionsForYear = async (year, targetRound, targetSk) => {
       const sel = $("session-select");
       try {
-        const r = await fetch(`${state.apiBase}/api/sessions?year=${year}`);
-        if (!r.ok) return [];
-        const d = await r.json();
+        const got = await fetchJsonResilient(`${state.apiBase}/api/sessions?year=${year}`, { cacheKey: `sessions_${year}` });
+        if (!got) return [];
+        const d = got.data;
         const sessions = d.sessions || [];
         state.sessionsCache = sessions;
         sel.innerHTML = sessions.length
@@ -1609,9 +1656,9 @@
     const loadRounds = async (season) => {
       const sel = $("pred-round-select");
       try {
-        const r = await fetch(`${state.apiBase}/api/sessions?year=${season}`);
-        if (r.ok) {
-          const d = await r.json();
+        const got = await fetchJsonResilient(`${state.apiBase}/api/sessions?year=${season}`, { cacheKey: `sessions_${season}` });
+        if (got) {
+          const d = got.data;
           const sessions = d.sessions || [];
           if (sessions.length) {
             // A round can be forecast once its qualifying is done, even if the race has not run yet.
@@ -1628,7 +1675,7 @@
           }
         }
       } catch (_) {}
-      sel.innerHTML = `<option value="1">Latest Completed Qualifying</option>`;
+      sel.innerHTML = `<option value="">Latest Qualified Round</option>`;
     };
 
     let forecastReqId = 0;
@@ -1681,13 +1728,31 @@
       const startedAt = performance.now();
 
       try {
-        const r = await fetch(`${state.apiBase}/api/predict/post-quali`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ season, round }),
-        });
+        // One automatic retry covers a free-tier backend that is still waking up.
+        let r = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+          const timer = ctrl ? setTimeout(() => ctrl.abort(), 45000) : null;
+          try {
+            r = await fetch(`${state.apiBase}/api/predict/post-quali`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ season, round }),
+              ...(ctrl ? { signal: ctrl.signal } : {}),
+            });
+            if (timer) clearTimeout(timer);
+            if (r.status < 500) break;
+          } catch (_) {
+            if (timer) clearTimeout(timer);
+            r = null;
+          }
+          if (reqId !== forecastReqId) return;
+          await new Promise((res) => setTimeout(res, 1200));
+        }
         if (reqId !== forecastReqId) return;
-        if (r.ok) {
+        if (!r) {
+          $("pred-table-list").innerHTML = `<div class="empty-state">Server is waking up. Tap Run Post-Quali Forecast again in a few seconds.</div>`;
+        } else if (r.ok) {
           renderPostQuali(await r.json());
         } else {
           const err = await r.json().catch(() => ({}));
@@ -1716,6 +1781,7 @@
       navigator.serviceWorker.register("sw.js").catch(() => {});
     }
     bindWindowControls();
+    warmBackends();
     if (state.page === "live") initLivePage();
     else if (state.page === "predictions") initPredictionsPage();
     else initStandingsPage();

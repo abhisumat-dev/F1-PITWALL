@@ -22,6 +22,8 @@ import logging
 import math
 import os
 import sys
+import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +58,50 @@ LOGGER = logging.getLogger(__name__)
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+# year -> (monotonic timestamp, payload); keeps the calendar instant and stable.
+_SESSIONS_CACHE: Dict[int, Any] = {}
+_SESSIONS_TTL_S = 120.0
+# (season, round) -> (monotonic timestamp, packet); avoids recomputing identical forecasts.
+_POST_QUALI_CACHE: Dict[Any, Any] = {}
+_POST_QUALI_TTL_S = 90.0
+_POST_QUALI_LOCK = threading.Lock()
+
+
+def _jolpica_calendar(jolpica: JolpicaClient, year: int) -> List[Dict[str, Any]]:
+    """Calendar built only from Jolpica (same shape as OpenF1 race sessions)."""
+    now = datetime.now(timezone.utc)
+    out: List[Dict[str, Any]] = []
+    for race in jolpica.get_schedule(year):
+        circuit = race.get("Circuit") or {}
+        start_iso = f"{race.get('date')}T{(race.get('time') or '12:00:00Z')}"
+        try:
+            start = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=timezone.utc)
+        except ValueError:
+            start = None
+        completed = bool(start and (now - start).total_seconds() > 2 * 3600)
+        gp_name = str(race.get("raceName") or f"Round {race.get('round')}")
+        circuit_name = str(circuit.get("circuitName") or "")
+        c2d = resolve_circuit_2d(circuit_id=circuit.get("circuitId"), name=circuit_name, grand_prix=gp_name)
+        out.append(
+            {
+                "session_key": None,
+                "meeting_key": None,
+                "season": int(year),
+                "round": int(race["round"]),
+                "grand_prix": gp_name,
+                "circuit_name": circuit_name,
+                "circuit_slug": c2d.get("slug") if c2d else None,
+                "date_start": start.isoformat() if start else None,
+                "date_end": None,
+                "completed": completed,
+                "is_cancelled": False,
+            }
+        )
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -360,6 +406,21 @@ class PitWallRuntime:
         season: Optional[int] = None,
         round_number: Optional[int] = None,
     ) -> Dict[str, Any]:
+        key = (season, round_number)
+        with _POST_QUALI_LOCK:
+            hit = _POST_QUALI_CACHE.get(key)
+            if hit and (time.monotonic() - hit[0]) < _POST_QUALI_TTL_S:
+                return hit[1]
+            # Computed under the lock so simultaneous requests share one result.
+            packet = self._generate_post_quali_uncached(season, round_number)
+            _POST_QUALI_CACHE[key] = (time.monotonic(), packet)
+            return packet
+
+    def _generate_post_quali_uncached(
+        self,
+        season: Optional[int] = None,
+        round_number: Optional[int] = None,
+    ) -> Dict[str, Any]:
         try:
             packet = self.predictor.predict_post_quali(season=season, round_number=round_number)
         except (ModelNotAvailableError, PredictionError, JolpicaError) as exc:
@@ -475,33 +536,54 @@ def create_app(
     async def api_sessions(
         year: int = Query(default=2026, ge=2023, le=2030),
     ) -> Dict[str, Any]:
+        cached = _SESSIONS_CACHE.get(year)
+        if cached and (time.monotonic() - cached[0]) < _SESSIONS_TTL_S:
+            return cached[1]
+
+        source = "openf1"
         try:
             sessions = await asyncio.to_thread(rt.replay.list_available_sessions, year)
         except OpenF1Error as exc:
-            raise HTTPException(status_code=502, detail=f"OpenF1 unavailable: {exc}") from exc
-        # Cross-check completion against official Jolpica race results when available
-        try:
-            latest_done = await asyncio.to_thread(rt.jolpica.get_latest_round_with_results, year)
-            if latest_done is not None:
-                for s in sessions:
-                    if int(s.get("round") or 0) > latest_done:
-                        s["completed"] = False
-        except JolpicaError:
-            pass
-        # Qualifying can finish before the race. The post-quali forecast only needs
-        # qualifying results, so expose that readiness as its own flag.
+            # OpenF1 locks its free API during live sessions (HTTP 401). Never fail the
+            # UI for that: fall back to the Jolpica calendar, then to the last good copy.
+            LOGGER.warning("OpenF1 calendar unavailable (%s); using Jolpica calendar", exc)
+            source = "jolpica"
+            try:
+                sessions = await asyncio.to_thread(_jolpica_calendar, rt.jolpica, year)
+            except JolpicaError as exc2:
+                if cached:
+                    return cached[1]
+                raise HTTPException(status_code=502, detail=f"Calendar unavailable: {exc2}") from exc2
+
         quali_rounds: Optional[set] = None
-        try:
-            quali_races = await asyncio.to_thread(rt.jolpica.get_qualifying_results, year)
-            quali_rounds = {int(q["round"]) for q in quali_races if q.get("QualifyingResults")}
-        except JolpicaError:
-            quali_rounds = None
+        latest_done: Optional[int] = None
+        # Both lookups are independent; run them concurrently to cut wall-clock time.
+        quali_task = asyncio.to_thread(rt.jolpica.get_qualifying_results, year)
+        done_task = (
+            asyncio.to_thread(rt.jolpica.get_latest_round_with_results, year)
+            if source == "openf1"
+            else None
+        )
+        results = await asyncio.gather(
+            quali_task, *( [done_task] if done_task is not None else [] ), return_exceptions=True
+        )
+        if not isinstance(results[0], BaseException):
+            quali_rounds = {int(q["round"]) for q in results[0] if q.get("QualifyingResults")}
+        if len(results) > 1 and not isinstance(results[1], BaseException):
+            latest_done = results[1]
+        if latest_done is not None:
+            for s in sessions:
+                if int(s.get("round") or 0) > latest_done:
+                    s["completed"] = False
+        # Qualifying can finish before the race, so expose that as its own flag.
         for s in sessions:
             if quali_rounds is None:
                 s["qualifying_completed"] = bool(s.get("completed"))
             else:
                 s["qualifying_completed"] = int(s.get("round") or 0) in quali_rounds
-        return {"year": year, "count": len(sessions), "sessions": sessions}
+        payload = {"year": year, "count": len(sessions), "source": source, "sessions": sessions}
+        _SESSIONS_CACHE[year] = (time.monotonic(), payload)
+        return payload
 
     @app.get("/api/race-results")
     async def api_race_results(

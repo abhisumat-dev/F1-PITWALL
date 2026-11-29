@@ -203,9 +203,14 @@ def fetch_race_rows(
     jolpica: JolpicaClient, season: int, round_number: int
 ) -> List[Dict[str, Any]]:
     """Driver rows for one race; works before *and* after the race is run."""
-    meta = jolpica.get_race(season, round_number)
-    results_races = jolpica.get_race_results(season, round_number)
-    quali_races = jolpica.get_qualifying_results(season, round_number)
+    # The three Jolpica lookups are independent: overlap their network latency.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_meta = pool.submit(jolpica.get_race, season, round_number)
+        f_res = pool.submit(jolpica.get_race_results, season, round_number)
+        f_q = pool.submit(jolpica.get_qualifying_results, season, round_number)
+        meta, results_races, quali_races = f_meta.result(), f_res.result(), f_q.result()
     if meta is None:
         meta = (results_races or quali_races or [None])[0]
     if meta is None:

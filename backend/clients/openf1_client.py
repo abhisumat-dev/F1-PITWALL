@@ -142,6 +142,7 @@ class OpenF1Client:
         self._lock = threading.Lock()
         self._last_request_at = float("-inf")
         self.http_calls = 0  # uncached requests actually sent
+        self._blocked_until = 0.0  # monotonic time until which OpenF1 is considered locked
 
         self.session = session or requests.Session()
         self.session.headers.update(
@@ -356,11 +357,26 @@ class OpenF1Client:
         if use_cache:
             rows = self._read_cache(directory, stem, ttl_s)
         if rows is None:
+            if self._blocked_until > time.monotonic():
+                # OpenF1 is locked (live session): skip the doomed call, use stale cache if any.
+                stale = self._read_cache(directory, stem, None) if use_cache else None
+                if stale is not None:
+                    return stale
+                raise OpenF1Error("OpenF1 temporarily restricted (live session in progress)")
             url = f"{self.base_url}/{endpoint}"
             qs = self._build_query(query)
             if qs:
                 url = f"{url}?{qs}"
-            payload = self._fetch_json(url, empty_on_404=True)
+            try:
+                payload = self._fetch_json(url, empty_on_404=True)
+            except OpenF1Error as exc:
+                if "HTTP 401" in str(exc):
+                    self._blocked_until = time.monotonic() + 300.0
+                stale = self._read_cache(directory, stem, None) if use_cache else None
+                if stale is not None:
+                    LOGGER.warning("OpenF1 failed (%s); serving stale cache for %s", exc, stem)
+                    return stale
+                raise
             if isinstance(payload, dict):
                 detail = str(payload.get("detail", "")).lower()
                 if "no results" in detail:

@@ -391,3 +391,38 @@ def test_whitebox_radio_ssrf_guard_and_sector_colours(tmp_path: Path) -> None:
     assert s_nor["s1_status"] == "GREEN"   # beat own 28.5 -> 28.3, slower than VER's 28.0
     assert s_nor["s2_status"] == "YELLOW"  # slower than own 31.0 -> 31.4
     assert s_nor["s3_status"] == "PURPLE"  # new overall best 32.1 < 32.2
+
+
+def test_whitebox_calendar_falls_back_to_jolpica_when_openf1_locked() -> None:
+    """OpenF1 returns HTTP 401 during live sessions; /api/sessions must still answer."""
+    from clients.openf1_client import OpenF1Error
+    from server.main import PitWallRuntime, create_app
+    from fastapi.testclient import TestClient
+
+    class _LockedReplay:
+        def list_available_sessions(self, year):
+            raise OpenF1Error("HTTP 401 live session in progress")
+
+        def status(self):
+            return {"loaded": False}
+
+    class _StubJolpica:
+        def get_schedule(self, year):
+            return [{"round": "1", "raceName": "Test Grand Prix", "date": "2020-01-01",
+                     "Circuit": {"circuitId": "x", "circuitName": "Test Circuit"}}]
+
+        def get_qualifying_results(self, year, round_number=None):
+            return [{"round": "1", "QualifyingResults": [{"position": "1"}]}]
+
+    rt = PitWallRuntime(initial_mode="replay")
+    rt.replay.list_available_sessions = _LockedReplay().list_available_sessions
+    rt.jolpica = _StubJolpica()
+    from server import main as server_main
+
+    server_main._SESSIONS_CACHE.clear()
+    with TestClient(create_app(runtime=rt, mount_frontend=False)) as client:
+        body = client.get("/api/sessions?year=2026").json()
+    assert body["source"] == "jolpica"
+    assert body["sessions"][0]["round"] == 1
+    assert body["sessions"][0]["qualifying_completed"] is True
+    server_main._SESSIONS_CACHE.clear()
