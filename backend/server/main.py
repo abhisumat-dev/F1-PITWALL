@@ -488,6 +488,19 @@ def create_app(
                         s["completed"] = False
         except JolpicaError:
             pass
+        # Qualifying can finish before the race. The post-quali forecast only needs
+        # qualifying results, so expose that readiness as its own flag.
+        quali_rounds: Optional[set] = None
+        try:
+            quali_races = await asyncio.to_thread(rt.jolpica.get_qualifying_results, year)
+            quali_rounds = {int(q["round"]) for q in quali_races if q.get("QualifyingResults")}
+        except JolpicaError:
+            quali_rounds = None
+        for s in sessions:
+            if quali_rounds is None:
+                s["qualifying_completed"] = bool(s.get("completed"))
+            else:
+                s["qualifying_completed"] = int(s.get("round") or 0) in quali_rounds
         return {"year": year, "count": len(sessions), "sessions": sessions}
 
     @app.get("/api/race-results")

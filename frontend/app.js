@@ -1614,13 +1614,15 @@
           const d = await r.json();
           const sessions = d.sessions || [];
           if (sessions.length) {
+            // A round can be forecast once its qualifying is done, even if the race has not run yet.
+            const canPredict = (s) => (s.qualifying_completed ?? s.completed !== false);
             sel.innerHTML = sessions.map((s) => {
-              const done = s.completed !== false;
-              const label = `Round ${s.round || 1} — ${s.grand_prix}${done ? "" : " (Not Completed)"}`;
-              return `<option value="${s.round || 1}" ${done ? "" : "disabled"}>${esc(label)}</option>`;
+              const ready = canPredict(s);
+              const label = `Round ${s.round || 1} — ${s.grand_prix}${ready ? "" : " (Qualifying Pending)"}`;
+              return `<option value="${s.round || 1}" ${ready ? "" : "disabled"}>${esc(label)}</option>`;
             }).join("");
-            const completed = sessions.filter((s) => s.completed !== false);
-            const latest = completed.length ? completed[completed.length - 1] : sessions[sessions.length - 1];
+            const ready = sessions.filter(canPredict);
+            const latest = ready.length ? ready[ready.length - 1] : sessions[sessions.length - 1];
             sel.value = String(latest.round || 1);
             return;
           }
