@@ -1,0 +1,74 @@
+diff --git a/backend/server/main.py b/backend/server/main.py
+index 11bf1b5..529d266 100644
+--- a/backend/server/main.py
++++ b/backend/server/main.py
+@@ -488,6 +488,19 @@ def create_app(
+                         s["completed"] = False
+         except JolpicaError:
+             pass
++        # Qualifying can finish before the race. The post-quali forecast only needs
++        # qualifying results, so expose that readiness as its own flag.
++        quali_rounds: Optional[set] = None
++        try:
++            quali_races = await asyncio.to_thread(rt.jolpica.get_qualifying_results, year)
++            quali_rounds = {int(q["round"]) for q in quali_races if q.get("QualifyingResults")}
++        except JolpicaError:
++            quali_rounds = None
++        for s in sessions:
++            if quali_rounds is None:
++                s["qualifying_completed"] = bool(s.get("completed"))
++            else:
++                s["qualifying_completed"] = int(s.get("round") or 0) in quali_rounds
+         return {"year": year, "count": len(sessions), "sessions": sessions}
+ 
+     @app.get("/api/race-results")
+diff --git a/extension/app.js b/extension/app.js
+index 8191dd3..93e9c08 100644
+--- a/extension/app.js
++++ b/extension/app.js
+@@ -1614,13 +1614,15 @@
+           const d = await r.json();
+           const sessions = d.sessions || [];
+           if (sessions.length) {
++            // A round can be forecast once its qualifying is done, even if the race has not run yet.
++            const canPredict = (s) => (s.qualifying_completed ?? s.completed !== false);
+             sel.innerHTML = sessions.map((s) => {
+-              const done = s.completed !== false;
+-              const label = `Round ${s.round || 1} — ${s.grand_prix}${done ? "" : " (Not Completed)"}`;
+-              return `<option value="${s.round || 1}" ${done ? "" : "disabled"}>${esc(label)}</option>`;
++              const ready = canPredict(s);
++              const label = `Round ${s.round || 1} — ${s.grand_prix}${ready ? "" : " (Qualifying Pending)"}`;
++              return `<option value="${s.round || 1}" ${ready ? "" : "disabled"}>${esc(label)}</option>`;
+             }).join("");
+-            const completed = sessions.filter((s) => s.completed !== false);
+-            const latest = completed.length ? completed[completed.length - 1] : sessions[sessions.length - 1];
++            const ready = sessions.filter(canPredict);
++            const latest = ready.length ? ready[ready.length - 1] : sessions[sessions.length - 1];
+             sel.value = String(latest.round || 1);
+             return;
+           }
+diff --git a/frontend/app.js b/frontend/app.js
+index 8191dd3..93e9c08 100644
+--- a/frontend/app.js
++++ b/frontend/app.js
+@@ -1614,13 +1614,15 @@
+           const d = await r.json();
+           const sessions = d.sessions || [];
+           if (sessions.length) {
++            // A round can be forecast once its qualifying is done, even if the race has not run yet.
++            const canPredict = (s) => (s.qualifying_completed ?? s.completed !== false);
+             sel.innerHTML = sessions.map((s) => {
+-              const done = s.completed !== false;
+-              const label = `Round ${s.round || 1} — ${s.grand_prix}${done ? "" : " (Not Completed)"}`;
+-              return `<option value="${s.round || 1}" ${done ? "" : "disabled"}>${esc(label)}</option>`;
++              const ready = canPredict(s);
++              const label = `Round ${s.round || 1} — ${s.grand_prix}${ready ? "" : " (Qualifying Pending)"}`;
++              return `<option value="${s.round || 1}" ${ready ? "" : "disabled"}>${esc(label)}</option>`;
+             }).join("");
+-            const completed = sessions.filter((s) => s.completed !== false);
+-            const latest = completed.length ? completed[completed.length - 1] : sessions[sessions.length - 1];
++            const ready = sessions.filter(canPredict);
++            const latest = ready.length ? ready[ready.length - 1] : sessions[sessions.length - 1];
+             sel.value = String(latest.round || 1);
+             return;
+           }
