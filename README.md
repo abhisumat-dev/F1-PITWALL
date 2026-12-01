@@ -27,10 +27,10 @@ flowchart LR
 
 2. **Live Race & Final Results (`/live.html`)**
    - **Past Race Results:** Official final grid after the chequered flag, complete full-race horizontal **Tyre Stint Timelines** (`S / M / H / I / W` compound badges + lap ages across all 22 cars), **Full Classification** (`POS`, `DRIVER / TEAM`, `GRID`, `TYRE`, `BEST LAP`, `GAP / PTS`), 2D circuit map, **Final Race Podium (P1–P3)** cards, **FIA Race Control**, and **Team Radio** with local **faster-whisper** speech-to-text transcripts.
-   - **Live Race Feed:** Connects to F1's unauthenticated SignalR Core stream over `ws://localhost:8000/ws/live` with **zero-flicker keyed DOM reconciliation**, 60 FPS car movement (when GPS is unlocked), `0–60s` **TV Broadcast Sync Delay** slider, and automatic **Next Race Schedule + Upcoming Circuit** standby view when no live F1 session is active on track.
+   - **Live Race Feed:** Connects to F1's unauthenticated SignalR Core stream over `ws://localhost:8000/ws/live` with **zero-flicker keyed DOM reconciliation**, **60 FPS timing-estimated car positions** around the 2D circuit (automatically upgrading to official GPS when `F1_LIVE_TOKEN` is set), **Live Top 3 on Track** cards, `0–60s` **TV Broadcast Sync Delay** slider, and automatic **Next Race Schedule + Upcoming Circuit** standby view when no live F1 session is active on track.
 
 3. **Post-Qualifying Top-3 Predictions (`/predictions.html`)**
-   - Evaluates Top-3 podium (`sum = 300.0%`) and race-win (`sum = 100.0%`) probabilities across the full 22-car starting grid using the trained 35-feature **Histogram Gradient Boosting (`hgb`)** model, paired with a centered rotating hourglass computing sequence and 2D circuit map.
+   - Evaluates Top-3 podium (`sum = 300.0%`) and race-win (`sum = 100.0%`) probabilities across the full 22-car starting grid using the trained **40-feature Histogram Gradient Boosting (`hgb`)** model (incorporating 2023–2026 **Free Practice `FP1 / FP2 / FP3`** pace, classification, and lap-count features alongside qualifying & rolling form), paired with a sand-filled hourglass computing indicator and 2D circuit map.
 
 ### Resizable Floating Companion & Full-Screen Controls
 Every page includes two window buttons in the top-right bar:
@@ -44,7 +44,7 @@ Every page includes two window buttons in the top-right bar:
 ### 1. Start the Backend & Web App
 
 ```powershell
-# From repository root (D:\Projects\F1)
+# From repository root
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r backend/requirements.txt
@@ -86,7 +86,7 @@ Both models predict `is_podium = (finishing_position <= 3)` and use iterative wa
 
 | Stage | Artifact | Dataset | Selected Model | Walk-Forward Log-Loss | Top-1 Podium Hit Rate | Top-3 Accuracy |
 |---|---|---|---|---|---|---|
-| **Post-Qualifying (`pre_race`)** | `pre_race_model.joblib` | `3,920` driver-races (`194` GPs, 2018–2026) | `HistGradientBoosting` (`35` features) | **`0.2087`** *(vs `0.4149` uniform)* | **`78.6%`** *(`85.7%` in 2026)* | **`68.7%`** *(beats `67.3%` grid baseline)* |
+| **Post-Qualifying (`pre_race`)** | `pre_race_model.joblib` | `3,920` driver-races (`194` GPs, 2018–2026 + 2023–2026 FP1–FP3) | `HistGradientBoosting` (`40` features) | **`0.2147`** *(vs `0.4149` uniform)* | **`81.3%`** *(`85.7%` in 2026)* | **`67.4%`** *(beats `67.3%` grid baseline)* |
 | **Live In-Race (`in_race`)** | `live_race_model.joblib` | `49,426` lap snapshots (`2,604` race-laps, 2025–2026) | `LogisticRegression` (`34` features) | **`0.2204`** *(vs `0.4223` uniform)* | **`88.2%`** | **`70.1%`** *(rises cleanly from Lap 1 to Chequered Flag)* |
 
 To refresh historical data and retrain both models from scratch:
@@ -101,7 +101,7 @@ cd backend
 
 ## Optional Live GPS & Car Telemetry Token
 
-In free unauthenticated SignalR mode (`free_live`), F1's live timing feed provides live positions, gaps, sector times, tyre compounds/ages, weather, FIA Race Control, and Team Radio clips, while locking live `(x, y)` GPS and `CarData.z` telemetry. If you have an F1 session cookie/token, unlock live 60 FPS car movement and 4 Hz MoTeC telemetry splines via:
+In free unauthenticated SignalR mode (`free_live`), F1's live timing feed provides live positions, gaps, sector times, tyre compounds/ages, weather, FIA Race Control, and Team Radio clips (used to drive the 60 FPS timing-estimated track map), while locking raw `(x, y)` GPS (`Position.z`) and `CarData.z`. If you have an F1 session cookie/token, unlock true GPS car coordinates via:
 
 ```powershell
 $env:F1_LIVE_TOKEN = "your_cookie_string"
@@ -133,6 +133,12 @@ Run the full automated test suite (`contract`, `ml_pipeline`, `stage2_streams`, 
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest backend/tests/ -v
+```
+
+Run the 60-check live black-box probe against any running local or cloud instance:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/live_blackbox.py https://f1-pitwall-steel.vercel.app
 ```
 
 ---
