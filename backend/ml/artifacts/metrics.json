@@ -1,8 +1,8 @@
 {
   "pre_race": {
-    "version": "pre_race-hgb-20261125163124",
+    "version": "pre_race-hgb-20261201162156",
     "target": "is_podium",
-    "trained_at": "2026-11-25T16:31:24.459+00:00",
+    "trained_at": "2026-12-01T16:21:56.374+00:00",
     "model_name": "hgb",
     "selected_model": "hgb",
     "candidates": {
@@ -10,42 +10,42 @@
         "folds": [
           {
             "n_groups": 24,
-            "logloss": 0.23496226715546756,
+            "logloss": 0.23258595505148374,
             "uniform_logloss": 0.4232427235346083,
-            "top1_accuracy": 0.6666666666666666,
-            "top3_accuracy": 0.6388888888888888,
-            "mean_podium_prob": 0.5055484242075193,
-            "brier": 0.07443431933621909,
+            "top1_accuracy": 0.75,
+            "top3_accuracy": 0.625,
+            "mean_podium_prob": 0.5070311226690654,
+            "brier": 0.07362406890229477,
             "baseline_top3_accuracy": 0.6666666666666666,
             "fold": "season_2024"
           },
           {
             "n_groups": 24,
-            "logloss": 0.20214421234088076,
+            "logloss": 0.20279512422148818,
             "uniform_logloss": 0.42324272353460834,
-            "top1_accuracy": 0.9166666666666666,
+            "top1_accuracy": 0.875,
             "top3_accuracy": 0.75,
-            "mean_podium_prob": 0.5731042925031038,
-            "brier": 0.05857078845744044,
+            "mean_podium_prob": 0.5735140812637618,
+            "brier": 0.05887730798250346,
             "baseline_top3_accuracy": 0.75,
             "fold": "season_2025"
           },
           {
             "n_groups": 21,
-            "logloss": 0.21026053749669127,
+            "logloss": 0.21166637689307846,
             "uniform_logloss": 0.3983071138052843,
             "top1_accuracy": 0.8095238095238095,
             "top3_accuracy": 0.6190476190476191,
-            "mean_podium_prob": 0.47151116416067274,
-            "brier": 0.06881177832823511,
+            "mean_podium_prob": 0.46367579465200465,
+            "brier": 0.06929992808702987,
             "baseline_top3_accuracy": 0.6031746031746031,
             "fold": "season_2026"
           }
         ],
-        "mean_logloss": 0.21578900566434653,
-        "mean_top1_accuracy": 0.7976190476190476,
-        "mean_top3_accuracy": 0.6693121693121693,
-        "mean_brier": 0.06727229537396488,
+        "mean_logloss": 0.21568248538868348,
+        "mean_top1_accuracy": 0.8115079365079364,
+        "mean_top3_accuracy": 0.6646825396825397,
+        "mean_brier": 0.06726710165727603,
         "mean_uniform_logloss": 0.4149308536248337,
         "mean_baseline_top3_accuracy": 0.6732804232804233
       },
@@ -53,42 +53,42 @@
         "folds": [
           {
             "n_groups": 24,
-            "logloss": 0.23394832926995668,
+            "logloss": 0.25764488653332734,
             "uniform_logloss": 0.4232427235346083,
-            "top1_accuracy": 0.7083333333333334,
-            "top3_accuracy": 0.6527777777777778,
-            "mean_podium_prob": 0.5072849865549881,
-            "brier": 0.07395166655133555,
+            "top1_accuracy": 0.75,
+            "top3_accuracy": 0.6388888888888888,
+            "mean_podium_prob": 0.5095552898777684,
+            "brier": 0.0740525305323372,
             "baseline_top3_accuracy": 0.6666666666666666,
             "fold": "season_2024"
           },
           {
             "n_groups": 24,
-            "logloss": 0.1916484829421366,
+            "logloss": 0.19092918338648643,
             "uniform_logloss": 0.42324272353460834,
-            "top1_accuracy": 0.7916666666666666,
-            "top3_accuracy": 0.8055555555555556,
-            "mean_podium_prob": 0.5699060394901986,
-            "brier": 0.05681554786972304,
+            "top1_accuracy": 0.8333333333333334,
+            "top3_accuracy": 0.7638888888888888,
+            "mean_podium_prob": 0.5781510765347561,
+            "brier": 0.056849789525779855,
             "baseline_top3_accuracy": 0.75,
             "fold": "season_2025"
           },
           {
             "n_groups": 21,
-            "logloss": 0.20048852308057166,
+            "logloss": 0.19548633273227575,
             "uniform_logloss": 0.3983071138052843,
             "top1_accuracy": 0.8571428571428571,
-            "top3_accuracy": 0.6031746031746031,
-            "mean_podium_prob": 0.5288342391669066,
-            "brier": 0.06464556495250032,
+            "top3_accuracy": 0.6190476190476191,
+            "mean_podium_prob": 0.5469431718108706,
+            "brier": 0.06319647655653546,
             "baseline_top3_accuracy": 0.6031746031746031,
             "fold": "season_2026"
           }
         ],
-        "mean_logloss": 0.20869511176422165,
-        "mean_top1_accuracy": 0.7857142857142857,
-        "mean_top3_accuracy": 0.6871693121693122,
-        "mean_brier": 0.06513759312451964,
+        "mean_logloss": 0.21468680088402983,
+        "mean_top1_accuracy": 0.8134920634920636,
+        "mean_top3_accuracy": 0.673941798941799,
+        "mean_brier": 0.06469959887155084,
         "mean_uniform_logloss": 0.4149308536248337,
         "mean_baseline_top3_accuracy": 0.6732804232804233
       }
@@ -105,10 +105,10 @@
       "season_2026"
     ],
     "validation": {
-      "logloss": 0.20869511176422165,
-      "top1_accuracy": 0.7857142857142857,
-      "top3_accuracy": 0.6871693121693122,
-      "brier": 0.06513759312451964,
+      "logloss": 0.21468680088402983,
+      "top1_accuracy": 0.8134920634920636,
+      "top3_accuracy": 0.673941798941799,
+      "brier": 0.06469959887155084,
       "uniform_logloss": 0.4149308536248337,
       "baseline_top3_accuracy": 0.6732804232804233
     }

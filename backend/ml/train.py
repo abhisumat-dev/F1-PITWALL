@@ -190,6 +190,10 @@ def make_splits(
 
 
 def _fit(model: Pipeline, X: pd.DataFrame, y: np.ndarray, weights: np.ndarray) -> Pipeline:
+    all_nan_cols = [c for c in X.columns if X[c].isna().all()]
+    if all_nan_cols:
+        X = X.copy()
+        X[all_nan_cols] = 0.0
     model.fit(X, y, clf__sample_weight=weights)
     return model
 

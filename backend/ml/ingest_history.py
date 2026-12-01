@@ -285,6 +285,134 @@ def match_session_to_race_date(
     return best
 
 
+def fetch_meeting_fp_stats(
+    openf1: OpenF1Client,
+    meeting_key: int,
+    *,
+    fp_session_keys: Optional[Set[int]] = None,
+) -> Dict[int, Dict[str, float]]:
+    """Aggregate Free Practice (FP1/FP2/FP3) classification & pace stats per driver.
+
+    Uses a single ``session_result?meeting_key=...`` call filtered strictly to
+    ``session_type == "Practice"`` sessions (zero leakage from Qualifying/Race).
+    Returns ``{}`` cleanly when OpenF1 is unavailable or locked.
+    """
+    try:
+        if fp_session_keys is None:
+            fp_sessions = openf1.get_sessions(meeting_key=int(meeting_key), session_type="Practice")
+            fp_session_keys = {
+                int(s["session_key"])
+                for s in fp_sessions
+                if _int_or_none(s.get("session_key")) is not None
+            }
+        if not fp_session_keys:
+            return {}
+        results = openf1.get("session_result", {"meeting_key": int(meeting_key)})
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.debug("OpenF1 FP stats unavailable for meeting %s: %s", meeting_key, exc)
+        return {}
+
+    # Compute session-best lap duration per Practice session for relative % gap
+    by_session: Dict[int, List[Mapping[str, Any]]] = {}
+    for row in results:
+        sk = _int_or_none(row.get("session_key"))
+        if sk in fp_session_keys:
+            by_session.setdefault(sk, []).append(row)
+
+    per_driver: Dict[int, Dict[str, List[float]]] = {}
+    for sk, rows in by_session.items():
+        durations = [
+            float(r["duration"])
+            for r in rows
+            if isinstance(r.get("duration"), (int, float)) and float(r["duration"]) > 20.0
+        ]
+        best_dur = min(durations) if durations else None
+        for r in rows:
+            dn = _int_or_none(r.get("driver_number"))
+            if dn is None:
+                continue
+            bucket = per_driver.setdefault(dn, {"pos": [], "gap_pct": [], "laps": []})
+            pos = _int_or_none(r.get("position"))
+            if pos is not None and pos > 0:
+                bucket["pos"].append(float(pos))
+            laps = _int_or_none(r.get("number_of_laps"))
+            if laps is not None and laps >= 0:
+                bucket["laps"].append(float(laps))
+            dur = r.get("duration")
+            if best_dur and isinstance(dur, (int, float)) and float(dur) >= best_dur:
+                bucket["gap_pct"].append((float(dur) / best_dur - 1.0) * 100.0)
+
+    out: Dict[int, Dict[str, float]] = {}
+    for dn, b in per_driver.items():
+        if not b["pos"] and not b["gap_pct"] and not b["laps"]:
+            continue
+        out[dn] = {
+            "fp_best_pos": min(b["pos"]) if b["pos"] else float("nan"),
+            "fp_avg_pos": float(np.mean(b["pos"])) if b["pos"] else float("nan"),
+            "fp_gap_to_best_pct": min(b["gap_pct"]) if b["gap_pct"] else float("nan"),
+            "fp_total_laps": float(sum(b["laps"])) if b["laps"] else float("nan"),
+        }
+    return out
+
+
+def enrich_pre_race_with_fp(
+    df: pd.DataFrame,
+    openf1: OpenF1Client,
+    *,
+    start_season: int = config.IN_RACE_START_SEASON,
+) -> pd.DataFrame:
+    """Attach historical FP1/FP2/FP3 stats from OpenF1 to 2023+ rounds in ``df``."""
+    out = df.copy()
+    for col in ("fp_best_pos", "fp_avg_pos", "fp_gap_to_best_pct", "fp_total_laps"):
+        if col not in out.columns:
+            out[col] = np.nan
+
+    seasons = sorted(int(s) for s in out["season"].dropna().unique() if int(s) >= int(start_season))
+    for season in seasons:
+        try:
+            race_meetings = {int(m["meeting_key"]) for m in openf1.list_races(season)}
+            race_sessions = [
+                s
+                for s in openf1.get_sessions(year=season, session_name="Race")
+                if _int_or_none(s.get("meeting_key")) in race_meetings
+            ]
+            fp_sessions = openf1.get_sessions(year=season, session_type="Practice")
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Skipping FP enrichment for %s: %s", season, exc)
+            continue
+
+        fp_by_meeting: Dict[int, Set[int]] = {}
+        for s in fp_sessions:
+            mk = _int_or_none(s.get("meeting_key"))
+            sk = _int_or_none(s.get("session_key"))
+            if mk is not None and sk is not None:
+                fp_by_meeting.setdefault(mk, set()).add(sk)
+
+        season_mask = out["season"] == season
+        for rnd in sorted(int(r) for r in out.loc[season_mask, "round"].dropna().unique()):
+            mask = season_mask & (out["round"] == rnd)
+            # Skip if already populated
+            if out.loc[mask, "fp_best_pos"].notna().any():
+                continue
+            rdate = out.loc[mask, "race_date"].iloc[0]
+            matched = match_session_to_race_date(race_sessions, rdate)
+            if not matched:
+                continue
+            mk = _int_or_none(matched.get("meeting_key"))
+            if mk is None or mk not in fp_by_meeting:
+                continue
+            stats = fetch_meeting_fp_stats(openf1, mk, fp_session_keys=fp_by_meeting[mk])
+            if not stats:
+                continue
+            nums = pd.to_numeric(out.loc[mask, "driver_number"], errors="coerce")
+            for col in ("fp_best_pos", "fp_avg_pos", "fp_gap_to_best_pct", "fp_total_laps"):
+                out.loc[mask, col] = nums.map(
+                    lambda n, c=col: stats.get(int(n), {}).get(c, np.nan) if pd.notna(n) else np.nan
+                )
+        LOGGER.info("FP enrichment complete for season %s", season)
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # In-race snapshots (OpenF1)
 # --------------------------------------------------------------------------- #

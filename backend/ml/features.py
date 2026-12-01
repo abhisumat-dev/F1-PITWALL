@@ -45,6 +45,10 @@ RAW_PRE_RACE_COLUMNS: List[str] = [
     "q2_s",
     "q3_s",
     "quali_best_s",
+    "fp_best_pos",
+    "fp_avg_pos",
+    "fp_gap_to_best_pct",
+    "fp_total_laps",
     "finish_position",
     "position_text",
     "status",
@@ -90,6 +94,11 @@ PRE_RACE_FEATURES: List[str] = [
     "quali_pos",
     "grid_penalty_places",
     "quali_gap_to_pole_pct",
+    "fp_best_pos",
+    "fp_avg_pos",
+    "fp_gap_to_best_pct",
+    "fp_total_laps",
+    "fp_vs_quali_delta",
     "is_pole",
     "front_row",
     "field_size",
@@ -529,6 +538,11 @@ def build_pre_race_features(raw: pd.DataFrame) -> pd.DataFrame:
     df["quali_pos"] = quali_pos
     df["grid_penalty_places"] = grid_pos - quali_pos
     df["quali_gap_to_pole_pct"] = quali_gap
+    df["fp_best_pos"] = pd.to_numeric(df["fp_best_pos"], errors="coerce")
+    df["fp_avg_pos"] = pd.to_numeric(df["fp_avg_pos"], errors="coerce")
+    df["fp_gap_to_best_pct"] = pd.to_numeric(df["fp_gap_to_best_pct"], errors="coerce")
+    df["fp_total_laps"] = pd.to_numeric(df["fp_total_laps"], errors="coerce")
+    df["fp_vs_quali_delta"] = df["fp_avg_pos"] - quali_pos
     df["is_pole"] = (grid_pos == 1).astype(float)
     df["front_row"] = (grid_pos <= 2).astype(float)
     df["field_size"] = field_size

@@ -38,6 +38,7 @@ from ml.features import (
 )
 from ml.ingest_history import (
     build_pre_race_dataset,
+    fetch_meeting_fp_stats,
     fetch_race_rows,
     match_session_to_race_date,
 )
@@ -303,14 +304,21 @@ class RacePredictor:
         extra: Dict[str, Any] = {}
         if use_openf1:
             extra = self._resolve_openf1(season, str(race["race_date"].iloc[0]))
+            numbers = pd.to_numeric(race["driver_number"], errors="coerce")
             if not completed:
                 official = self._openf1_grid(extra.get("session_key"))
                 if official:
-                    numbers = pd.to_numeric(race["driver_number"], errors="coerce")
                     mapped = numbers.map(lambda n: official.get(int(n)) if pd.notna(n) else None)
                     if mapped.notna().sum() >= max(2, len(race) // 2):
                         race["grid"] = mapped.where(mapped.notna(), race["grid"])
                         grid_source = "openf1_starting_grid"
+            if extra.get("meeting_key") is not None:
+                fp_stats = fetch_meeting_fp_stats(self.openf1, int(extra["meeting_key"]))
+                if fp_stats:
+                    for col in ("fp_best_pos", "fp_avg_pos", "fp_gap_to_best_pct", "fp_total_laps"):
+                        race[col] = numbers.map(
+                            lambda n, c=col: fp_stats.get(int(n), {}).get(c) if pd.notna(n) else None
+                        )
 
         history = self._load_history()
         previous = history[~((history["season"] == season) & (history["round"] == round_number))]
