@@ -37,6 +37,10 @@ ALLOWED_RADIO_HOSTS = (
 
 DEFAULT_TRANSCRIPT_CACHE: Path = config.CACHE_DIR / "radio_transcripts.json"
 
+# One clip at a time keeps a 512 MB free-tier host from running out of memory/CPU.
+_TRANSCRIBE_SLOTS = threading.BoundedSemaphore(1)
+_MAX_RADIO_BYTES = 6 * 1024 * 1024
+
 __all__ = [
     "RadioTranscriber",
     "is_allowed_radio_url",
@@ -183,11 +187,32 @@ class RadioTranscriber:
             }
 
         tmp_path: Optional[Path] = None
+        if not _TRANSCRIBE_SLOTS.acquire(blocking=False):
+            return {
+                "url": clean_url,
+                "transcript": None,
+                "cached": False,
+                "status": "busy",
+                "detail": "Another clip is being transcribed; try again shortly.",
+            }
         try:
-            with httpx.Client(timeout=timeout_s, follow_redirects=True) as client:
-                resp = client.get(clean_url, headers={"User-Agent": config.USER_AGENT})
-                resp.raise_for_status()
-                content = resp.content
+            # Redirects are followed manually so every hop stays on the SSRF allow-list.
+            current = clean_url
+            content = b""
+            with httpx.Client(timeout=timeout_s, follow_redirects=False) as client:
+                for _hop in range(3):
+                    resp = client.get(current, headers={"User-Agent": config.USER_AGENT})
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        nxt = str(httpx.URL(current).join(resp.headers.get("location", "")))
+                        if not is_allowed_radio_url(nxt):
+                            raise ValueError("Redirect target is not an allowed radio host.")
+                        current = nxt
+                        continue
+                    resp.raise_for_status()
+                    content = resp.content
+                    break
+            if len(content) > _MAX_RADIO_BYTES:
+                raise ValueError("Radio clip too large.")
 
             if not content:
                 return {
@@ -220,6 +245,7 @@ class RadioTranscriber:
                 "detail": str(exc),
             }
         finally:
+            _TRANSCRIBE_SLOTS.release()
             if tmp_path is not None:
                 try:
                     tmp_path.unlink(missing_ok=True)

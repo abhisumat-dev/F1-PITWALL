@@ -389,16 +389,20 @@ def _prior_rolling_mean(
     series: pd.Series, groups: Any, window: int, min_periods: int = 1
 ) -> pd.Series:
     """Rolling mean over each group's *previous* ``window`` rows."""
-    return series.groupby(groups, sort=False).transform(
-        lambda s: s.shift(1).rolling(window, min_periods=min_periods).mean()
+    shifted = series.groupby(groups, sort=False).shift(1)
+    n_levels = len(groups) if isinstance(groups, (list, tuple)) else 1
+    rolled = (
+        shifted.groupby(groups, sort=False)
+        .rolling(window, min_periods=min_periods)
+        .mean()
     )
+    return rolled.droplevel(list(range(n_levels))).reindex(series.index)
 
 
 def _prior_cumsum(series: pd.Series, groups: Any) -> pd.Series:
     """Cumulative sum over each group's previous rows (excludes the current)."""
-    return series.fillna(0.0).groupby(groups, sort=False).transform(
-        lambda s: s.shift(1, fill_value=0.0).cumsum()
-    )
+    filled = series.fillna(0.0)
+    return filled.groupby(groups, sort=False).cumsum() - filled
 
 
 # --------------------------------------------------------------------------- #
@@ -563,8 +567,13 @@ def build_pre_race_features(raw: pd.DataFrame) -> pd.DataFrame:
 
     # Circuit history ------------------------------------------------------------------
     by_circuit = [df["driver_id"], df["circuit_id"]]
-    df["driver_circuit_avg_finish"] = df["_finish"].groupby(by_circuit, sort=False).transform(
-        lambda s: s.shift(1).expanding(min_periods=1).mean()
+    shifted_fin = df["_finish"].groupby(by_circuit, sort=False).shift(1)
+    df["driver_circuit_avg_finish"] = (
+        shifted_fin.groupby(by_circuit, sort=False)
+        .expanding(min_periods=1)
+        .mean()
+        .droplevel([0, 1])
+        .reindex(df.index)
     )
     df["driver_circuit_wins"] = _prior_cumsum(won, by_circuit)
     df["driver_circuit_starts"] = _prior_cumsum(df["_started"], by_circuit)
@@ -576,49 +585,34 @@ def build_pre_race_features(raw: pd.DataFrame) -> pd.DataFrame:
         df.groupby(["constructor_id", "season", "round"], sort=False)
         .agg(
             race_index=("_race_index", "first"),
-            team_points=("_points", lambda s: s.sum(min_count=1)),
-            team_wins=("_won", lambda s: s.sum(min_count=1)),
+            team_points=("_points", "sum"),
+            team_points_cnt=("_points", "count"),
+            team_wins=("_won", "sum"),
+            team_wins_cnt=("_won", "count"),
             team_best_finish=("_finish", "min"),
             team_gap=("_quali_gap", "mean"),
         )
         .reset_index()
         .sort_values(["constructor_id", "race_index"], kind="mergesort")
+        .reset_index(drop=True)
     )
-    team_group = team.groupby("constructor_id", sort=False)
-    team["team_points_avg_5"] = team_group["team_points"].transform(
-        lambda s: s.shift(1).rolling(5, min_periods=1).mean()
-    )
-    team_pts_3 = team_group["team_points"].transform(
-        lambda s: s.shift(1).rolling(3, min_periods=1).mean()
-    )
-    team_pts_8 = team_group["team_points"].transform(
-        lambda s: s.shift(1).rolling(8, min_periods=1).mean()
-    )
+    team["team_points"] = team["team_points"].where(team["team_points_cnt"] > 0)
+    team["team_wins"] = team["team_wins"].where(team["team_wins_cnt"] > 0)
+    by_team = team["constructor_id"]
+    team["team_points_avg_5"] = _prior_rolling_mean(team["team_points"], by_team, 5)
+    team_pts_3 = _prior_rolling_mean(team["team_points"], by_team, 3)
+    team_pts_8 = _prior_rolling_mean(team["team_points"], by_team, 8)
     team["team_points_momentum"] = (team_pts_3 - team_pts_8).fillna(0.0)
 
-    team["team_win_rate_10"] = team_group["team_wins"].transform(
-        lambda s: s.shift(1).rolling(10, min_periods=1).mean()
-    )
-    team["team_best_finish_avg_5"] = team_group["team_best_finish"].transform(
-        lambda s: s.shift(1).rolling(5, min_periods=1).mean()
-    )
-    team_fin_3 = team_group["team_best_finish"].transform(
-        lambda s: s.shift(1).rolling(3, min_periods=1).mean()
-    )
-    team_fin_8 = team_group["team_best_finish"].transform(
-        lambda s: s.shift(1).rolling(8, min_periods=1).mean()
-    )
+    team["team_win_rate_10"] = _prior_rolling_mean(team["team_wins"], by_team, 10)
+    team["team_best_finish_avg_5"] = _prior_rolling_mean(team["team_best_finish"], by_team, 5)
+    team_fin_3 = _prior_rolling_mean(team["team_best_finish"], by_team, 3)
+    team_fin_8 = _prior_rolling_mean(team["team_best_finish"], by_team, 8)
     team["team_finish_improvement"] = (team_fin_8 - team_fin_3).fillna(0.0)
 
-    team["team_quali_gap_avg_5"] = team_group["team_gap"].transform(
-        lambda s: s.shift(1).rolling(5, min_periods=1).mean()
-    )
-    team_gap_3 = team_group["team_gap"].transform(
-        lambda s: s.shift(1).rolling(3, min_periods=1).mean()
-    )
-    team_gap_8 = team_group["team_gap"].transform(
-        lambda s: s.shift(1).rolling(8, min_periods=1).mean()
-    )
+    team["team_quali_gap_avg_5"] = _prior_rolling_mean(team["team_gap"], by_team, 5)
+    team_gap_3 = _prior_rolling_mean(team["team_gap"], by_team, 3)
+    team_gap_8 = _prior_rolling_mean(team["team_gap"], by_team, 8)
     team["team_quali_improvement_slope"] = (team_gap_8 - team_gap_3).fillna(0.0)
 
     df = df.merge(

@@ -739,7 +739,11 @@
         const res = await fetch(`${state.liveBase}/api/radio/transcribe?url=${encodeURIComponent(url)}`);
         if (res.ok) {
           const data = await res.json();
-          state.transcripts.set(url, (data && data.transcript) ? data.transcript.trim() : "");
+          if (data && data.status === "busy") {
+            setTimeout(() => { if (!state.transcripts.has(url)) requestWhisper(url); }, 6000);
+          } else {
+            state.transcripts.set(url, (data && data.transcript) ? data.transcript.trim() : "");
+          }
         }
       } catch (_) {} finally {
         state.transcribingUrls.delete(url);
