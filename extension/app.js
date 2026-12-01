@@ -660,7 +660,6 @@
      ======================================================================== */
   function initLivePage() {
     const trackRenderer = new window.TrackCanvasRenderer($("track-canvas"), { compact: false });
-    const telemetryRenderer = new window.TelemetryChartRenderer($("telemetry-canvas"));
 
     // Keyed DOM map for ZERO-FLICKER hover on live timing rows
     const timingRowMap = new Map();
@@ -1148,9 +1147,7 @@
       $("live-idle-panel").classList.remove("hidden");
       $("timing-main-panel").classList.add("hidden");
       $("podium-summary-panel").classList.add("hidden");
-      $("live-telemetry-panel").classList.add("hidden");
       $("comms-section-wrap").classList.add("hidden");
-      $("gps-lock-overlay").classList.add("hidden");
       $("fastest-lap-banner").classList.add("hidden");
       $("sector-records-row").classList.add("hidden");
 
@@ -1211,7 +1208,6 @@
       $("live-idle-panel").classList.add("hidden");
       $("timing-main-panel").classList.remove("hidden");
       $("podium-summary-panel").classList.remove("hidden");
-      $("live-telemetry-panel").classList.add("hidden");
       $("comms-section-wrap").classList.remove("hidden");
       $("fastest-lap-banner").classList.remove("hidden");
       $("sector-records-row").classList.remove("hidden");
@@ -1249,12 +1245,12 @@
         }
       }
 
-      // Past race results: show clean static 2D circuit map (no moving dots, no lock overlay)
-      $("gps-lock-overlay").classList.add("hidden");
+      // Past race results: show clean static 2D circuit map (no moving dots)
       trackRenderer.updateDrivers([], false);
 
       setSectorBests(data.session_best);
       renderDriversStable(data.drivers || [], data.lap_total || 50, data.lap_total || 50, false);
+      if ($("podium-panel-title")) $("podium-panel-title").textContent = "Final Race Podium";
       renderFinalPodiumCards(data);
 
       // Queue Whisper transcription for recent radio clips
@@ -1280,25 +1276,30 @@
 
       $("live-idle-panel").classList.add("hidden");
       $("timing-main-panel").classList.remove("hidden");
-      $("podium-summary-panel").classList.add("hidden");
-      $("live-telemetry-panel").classList.remove("hidden");
+      $("podium-summary-panel").classList.remove("hidden");
       $("comms-section-wrap").classList.remove("hidden");
       $("fastest-lap-banner").classList.remove("hidden");
       $("sector-records-row").classList.remove("hidden");
-      if ($("live-badge-text")) $("live-badge-text").textContent = "LIVE TRACK MOVEMENT · 60 FPS";
 
       const race = pkt.race || pkt.tick || {};
       const drivers = Array.isArray(race.drivers) ? race.drivers : [];
       const lapCur = race.lap_current != null ? race.lap_current : 0;
       const lapTot = race.lap_total != null ? race.lap_total : 50;
       const caps = pkt.capabilities || { gps_available: false, telemetry_available: false };
+      if ($("live-badge-text")) {
+        $("live-badge-text").textContent = caps.gps_available
+          ? "LIVE GPS · 60 FPS"
+          : "LIVE TIMING · ESTIMATED MAP";
+      }
 
       const status = String(race.track_status || "GREEN").toUpperCase();
       $("flag-pill").className = `status-pill flag-${status.toLowerCase()}`;
       $("flag-pill-text").textContent = status === "SC" ? "SAFETY CAR" : status === "VSC" ? "VIRTUAL SC" : `${status} FLAG`;
       const shortGp = String(pkt.grand_prix || "Live Session").replace(/\s*Grand Prix$/i, " GP").toUpperCase();
       $("session-pill-text").textContent = `${shortGp} · L${lapCur}/${lapTot}`;
-      $("live-stream-meta").textContent = caps.gps_available ? "Live GPS + Timing Active" : "Live Timing Active (GPS Locked)";
+      $("live-stream-meta").textContent = caps.gps_available
+        ? "Live GPS + Timing Active"
+        : "Timing-Estimated Track Map";
 
       if (race.weather) {
         const air = race.weather.air_temperature_c != null ? `${Number(race.weather.air_temperature_c).toFixed(1)}°C` : "--°C";
@@ -1314,13 +1315,10 @@
           trackRenderer.setCircuit(resolved);
           $("live-circuit-name").textContent = formatCircuitHeading(pkt.circuit.name || resolved.short_name);
           $("live-circuit-meta").textContent = Array.isArray(resolved.corners) && resolved.corners.length
-            ? `${resolved.corners.length}T`
-            : "";
+            ? `${resolved.corners.length}T${caps.gps_available ? "" : " · TIMING EST."}`
+            : (caps.gps_available ? "" : "TIMING EST.");
         }
       }
-
-      $("gps-lock-overlay").classList.toggle("hidden", Boolean(caps.gps_available));
-      $("telem-lock-overlay").classList.toggle("hidden", Boolean(caps.telemetry_available));
 
       setSectorBests(race.session_best);
 
@@ -1334,31 +1332,21 @@
       }
 
       renderDriversStable(drivers, lapCur, lapTot, true);
+      if ($("podium-panel-title")) $("podium-panel-title").textContent = "Live Top 3 on Track";
+      renderFinalPodiumCards({
+        drivers,
+        lap_total: lapTot,
+        message: "Waiting for live timing data...",
+      });
+      if ($("podium-laps-meta")) $("podium-laps-meta").textContent = `Lap ${lapCur}/${lapTot} · Live Order`;
 
-      // Live 60 FPS car movement on 2D circuit map
+      // Live 60 FPS car movement on 2D circuit map (real GPS when available, timing-estimated otherwise)
       trackRenderer.setSelectedDrivers([state.selectedDriverA, state.selectedDriverB]);
-      trackRenderer.updateDrivers(drivers, caps.gps_available);
-
-      const drvA = drivers.find((d) => Number(d.driver_number) === state.selectedDriverA);
-      const drvB = drivers.find((d) => Number(d.driver_number) === state.selectedDriverB);
-      if (drvA) {
-        const sp = drvA.telemetry && drvA.telemetry.speed_kph != null ? `${Math.round(drvA.telemetry.speed_kph)} KPH` : "--";
-        const gr = drvA.telemetry && drvA.telemetry.gear != null ? ` · G${drvA.telemetry.gear}` : "";
-        $("telem-drv-a").textContent = `${drvA.code} ${sp}${gr}`;
-      }
-      if (drvB) {
-        const sp = drvB.telemetry && drvB.telemetry.speed_kph != null ? `${Math.round(drvB.telemetry.speed_kph)} KPH` : "--";
-        const gr = drvB.telemetry && drvB.telemetry.gear != null ? ` · G${drvB.telemetry.gear}` : "";
-        $("telem-drv-b").textContent = `${drvB.code} ${sp}${gr}`;
-      }
-      const drsVal = drvA && drvA.telemetry ? drvA.telemetry.drs_active : null;
-      $("telem-drs-badge").textContent = drsVal === true ? "DRS OPEN" : drsVal === false ? "DRS CLOSED" : "DRS N/A";
-
-      telemetryRenderer.setDriversMeta(
-        { code: (drvA && drvA.code) || "A", color: "#38BDF8" },
-        { code: (drvB && drvB.code) || "B", color: "#FF8000" }
-      );
-      telemetryRenderer.pushSample(drvA && drvA.telemetry, drvB && drvB.telemetry, caps.telemetry_available);
+      trackRenderer.updateDrivers(drivers, caps.gps_available, {
+        estimateFromTiming: true,
+        trackStatus: status,
+        lapCurrent: lapCur,
+      });
 
       const clips = race.team_radio || [];
       for (const clip of clips) {
@@ -1510,7 +1498,6 @@
       $("results-meta-strip").classList.toggle("hidden", isLive);
       $("live-status-strip").classList.toggle("hidden", !isLive);
       $("podium-summary-panel").classList.toggle("hidden", isLive);
-      $("live-telemetry-panel").classList.toggle("hidden", !isLive);
 
       if (isLive) {
         renderIdleLiveSchedule();
@@ -1527,7 +1514,6 @@
         $("live-idle-panel").classList.add("hidden");
         $("timing-main-panel").classList.remove("hidden");
         $("podium-summary-panel").classList.remove("hidden");
-        $("live-telemetry-panel").classList.add("hidden");
         $("comms-section-wrap").classList.remove("hidden");
         if (state.latestResultsData) {
           applyFinalResults(state.latestResultsData);

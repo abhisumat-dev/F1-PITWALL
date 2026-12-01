@@ -147,7 +147,7 @@
 
           <div class="live-idle-banner">
             <p class="live-idle-copy">
-              There is no active Formula 1 session on track right now. Live timing, 60 FPS car movement, and 4 Hz telemetry will appear here automatically as soon as the next session begins.
+              There is no active Formula 1 session on track right now. Live timing, tyre stints, FIA Race Control, and timing-estimated track positions will appear here automatically as soon as the next session begins.
             </p>
           </div>
 
@@ -221,14 +221,7 @@
             </header>
 
             <div class="canvas-stage-lg" id="track-stage">
-              <canvas id="track-canvas" aria-label="2D Formula 1 circuit map with sector splits and live car movement"></canvas>
-              <div id="gps-lock-overlay" class="lock-banner hidden" role="status">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-                </svg>
-                <span>Live GPS Locked — Waiting for Live Track Feed</span>
-              </div>
+              <canvas id="track-canvas" aria-label="2D Formula 1 circuit map with sector splits and live car positions"></canvas>
             </div>
 
             <div id="sector-records-row" class="sector-records-row">
@@ -256,36 +249,13 @@
             </div>
           </section>
 
-          <!-- Shown in Past Race Results mode: Final Race Podium (P1 / P2 / P3) -->
+          <!-- Shown in both Past Race Results (Final Podium) and Live Race Feed (Live Top 3) -->
           <section id="podium-summary-panel" class="panel">
             <header class="panel-header">
-              <h2 class="panel-title">Final Race Podium</h2>
+              <h2 id="podium-panel-title" class="panel-title">Final Race Podium</h2>
               <span id="podium-laps-meta" class="meta-muted mono-val">Final Classification</span>
             </header>
             <div id="race-podium-cards" class="race-podium-list"></div>
-          </section>
-
-          <!-- Shown in Live Race Feed mode: Live 4Hz Car Telemetry Compare -->
-          <section id="live-telemetry-panel" class="panel telemetry-panel hidden">
-            <header class="panel-header telemetry-head">
-              <h2 class="panel-title">Live Car Telemetry · 4Hz Spline</h2>
-              <div class="telem-badges">
-                <span id="telem-drv-a" class="drv-chip chip-a">--</span>
-                <span id="telem-drv-b" class="drv-chip chip-b">--</span>
-                <span id="telem-drs-badge" class="meta-chip">DRS N/A</span>
-              </div>
-            </header>
-
-            <div class="telemetry-canvas-wrap-lg">
-              <canvas id="telemetry-canvas" aria-label="Smooth telemetry comparison graphs for Speed, Throttle, and Brake"></canvas>
-              <div id="telem-lock-overlay" class="lock-banner hidden" role="status">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-                </svg>
-                <span>Live Telemetry Locked — Waiting for Live Feed</span>
-              </div>
-            </div>
           </section>
         </div>
       </div>

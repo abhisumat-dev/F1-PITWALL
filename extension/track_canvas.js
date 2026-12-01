@@ -26,6 +26,14 @@
       this.driversSmooth = new Map();
       this.selectedDrivers = new Set();
       this.gpsAvailable = true;
+      this.estimateFromTiming = false;
+      this._arcLengths = null;
+      this._totalArc = 0;
+      this._estPhase = 0.08;
+      this._lastTickTs = 0;
+      this._refLapS = 85.0;
+      this._speedFactor = 1.0;
+      this._lastLeaderLap = null;
       this.rafId = null;
       this._bounds = null;
       this._ro = null;
@@ -63,27 +71,101 @@
         start_finish: circuitData.start_finish || pts[0],
       };
       this._computeBounds();
+      this._computeArcLengths();
       this._draw();
+    }
+
+    _computeArcLengths() {
+      const pts = this.circuit && this.circuit.points;
+      if (!pts || pts.length < 2) {
+        this._arcLengths = null;
+        this._totalArc = 0;
+        return;
+      }
+      const cum = new Array(pts.length + 1);
+      cum[0] = 0;
+      let total = 0;
+      for (let i = 1; i < pts.length; i++) {
+        total += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+        cum[i] = total;
+      }
+      total += Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y);
+      cum[pts.length] = total;
+      this._arcLengths = cum;
+      this._totalArc = Math.max(1, total);
+    }
+
+    _pointAtProgress(progress) {
+      const pts = this.circuit && this.circuit.points;
+      const cum = this._arcLengths;
+      if (!pts || !cum || pts.length < 2) return null;
+      const t = ((progress % 1) + 1) % 1;
+      const targetDist = t * this._totalArc;
+      let lo = 0;
+      let hi = pts.length;
+      while (lo < hi - 1) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] <= targetDist) lo = mid;
+        else hi = mid;
+      }
+      const segLen = Math.max(1e-6, cum[lo + 1] - cum[lo]);
+      const frac = (targetDist - cum[lo]) / segLen;
+      const a = pts[lo];
+      const b = pts[(lo + 1) % pts.length];
+      return { x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac };
     }
 
     setSelectedDrivers(nums) {
       this.selectedDrivers = new Set((nums || []).map(Number));
     }
 
-    updateDrivers(drivers, gpsAvailable) {
+    updateDrivers(drivers, gpsAvailable, opts) {
       this.gpsAvailable = Boolean(gpsAvailable);
+      const list = Array.isArray(drivers) ? drivers : [];
+      this.estimateFromTiming = Boolean(!this.gpsAvailable && opts && opts.estimateFromTiming && list.length > 0);
+
+      // Derive reference lap time & track-status speed scaling for timing-estimated mode
+      if (this.estimateFromTiming) {
+        const laps = list
+          .map((d) => Number(d.last_lap_time_s || d.best_lap_time_s || 0))
+          .filter((v) => Number.isFinite(v) && v >= 50 && v <= 160)
+          .sort((a, b) => a - b);
+        if (laps.length) {
+          this._refLapS = laps[Math.floor(laps.length * 0.35)];
+        }
+        const status = String((opts && opts.trackStatus) || "GREEN").toUpperCase();
+        this._speedFactor = status === "RED" ? 0.0 : status === "SC" ? 0.58 : status === "VSC" ? 0.72 : 1.0;
+
+        // Softly anchor phase to start/finish when leader begins a new lap
+        const lapCur = opts && opts.lapCurrent != null ? Number(opts.lapCurrent) : null;
+        if (lapCur != null && this._lastLeaderLap !== null && lapCur > this._lastLeaderLap) {
+          this._estPhase = 0.01;
+        }
+        if (lapCur != null) this._lastLeaderLap = lapCur;
+      } else {
+        this._lastLeaderLap = null;
+      }
+
       const seen = new Set();
-      for (const d of drivers || []) {
+      for (const d of list) {
         const dn = Number(d.driver_number);
         seen.add(dn);
         const hasXY = typeof d.x === "number" && typeof d.y === "number" && Number.isFinite(d.x) && Number.isFinite(d.y);
+        const pos = d.position != null ? Number(d.position) : 99;
+        const gapS =
+          pos === 1
+            ? 0
+            : typeof d.gap_to_leader_s === "number" && Number.isFinite(d.gap_to_leader_s)
+            ? Math.max(0, d.gap_to_leader_s)
+            : Math.max(0, (pos - 1) * 1.35);
         const target = {
           driver_number: dn,
           code: String(d.code || dn),
-          position: d.position != null ? Number(d.position) : 99,
+          position: pos,
           team_colour: d.team_colour ? "#" + String(d.team_colour).replace("#", "") : "#94A3B8",
           in_pit: Boolean(d.in_pit),
           retired: Boolean(d.retired),
+          gap_s: gapS,
           x: hasXY ? d.x : null,
           y: hasXY ? d.y : null,
         };
@@ -98,21 +180,48 @@
           this.driversSmooth.delete(dn);
         }
       }
-      if (!this.rafId && this.gpsAvailable && this.driversTarget.size > 0) {
-        this.start();
+      if ((this.gpsAvailable || this.estimateFromTiming) && this.driversTarget.size > 0) {
+        if (!this.rafId) this.start();
       } else {
+        this.stop();
         this._draw();
       }
     }
 
     start() {
       if (this.rafId) return;
-      const tick = () => {
-        this._stepLerp();
+      this._lastTickTs = performance.now();
+      const tick = (now) => {
+        const dt = Math.min(0.2, Math.max(0, (now - this._lastTickTs) / 1000));
+        this._lastTickTs = now;
+        if (this.estimateFromTiming) this._stepEstimated(dt);
+        else this._stepLerp();
         this._draw();
         this.rafId = requestAnimationFrame(tick);
       };
       this.rafId = requestAnimationFrame(tick);
+    }
+
+    _stepEstimated(dt) {
+      if (!this.circuit || !this._arcLengths) return;
+      const lapDur = Math.max(50, this._refLapS || 85.0);
+      this._estPhase = (this._estPhase + (dt * this._speedFactor) / lapDur) % 1.0;
+      const alpha = 0.18;
+      for (const [dn, target] of this.driversTarget.entries()) {
+        if (target.retired) continue;
+        const progress = target.in_pit ? 0.992 : this._estPhase - target.gap_s / lapDur;
+        const pt = this._pointAtProgress(progress);
+        if (!pt) continue;
+        target.x = pt.x;
+        target.y = pt.y;
+        const cur = this.driversSmooth.get(dn);
+        if (!cur || Math.hypot(pt.x - cur.x, pt.y - cur.y) > 2500) {
+          this.driversSmooth.set(dn, { x: pt.x, y: pt.y });
+        } else {
+          cur.x += (pt.x - cur.x) * alpha;
+          cur.y += (pt.y - cur.y) * alpha;
+        }
+      }
     }
 
     stop() {
@@ -324,8 +433,8 @@
         }
       }
 
-      // 4. Live Car Markers (drawn in reverse position order so P1 sits on top!)
-      if (this.gpsAvailable && this.driversTarget.size > 0) {
+      // 4. Live Car Markers (real GPS or timing-estimated, drawn reverse order so P1 sits on top)
+      if ((this.gpsAvailable || this.estimateFromTiming) && this.driversTarget.size > 0) {
         const ordered = Array.from(this.driversTarget.values())
           .filter((d) => !d.retired && d.x !== null && d.y !== null)
           .sort((a, b) => b.position - a.position);
