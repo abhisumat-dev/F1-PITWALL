@@ -112,16 +112,18 @@ JOLPICA_BASE_URL: str = _env_str(
 JOLPICA_MIN_INTERVAL_S: float = _env_float("JOLPICA_MIN_INTERVAL_S", 0.26)
 JOLPICA_BACKOFF_BASE_S: float = _env_float("JOLPICA_BACKOFF_BASE_S", 2.0)
 JOLPICA_PAGE_LIMIT: int = 100
-# Completed seasons are cached forever; the current season is refreshed.
-JOLPICA_CURRENT_SEASON_TTL_S: float = _env_float("JOLPICA_CURRENT_TTL_S", 900.0)
+# Completed seasons are cached forever; the current season is refreshed quickly
+# so newly finished qualifying / race classifications surface without long delays.
+JOLPICA_CURRENT_SEASON_TTL_S: float = _env_float("JOLPICA_CURRENT_TTL_S", 180.0)
+JOLPICA_QUALIFYING_TTL_S: float = _env_float("JOLPICA_QUALIFYING_TTL_S", 60.0)
 
 # OpenF1 (free, unauthenticated historical REST API, 2023-2026).
 # Free tier: 3 req/s and 30 req/min -> one uncached call every 2.1 s.
 OPENF1_BASE_URL: str = _env_str("OPENF1_BASE_URL", "https://api.openf1.org/v1").rstrip("/")
 OPENF1_MIN_INTERVAL_S: float = _env_float("OPENF1_MIN_INTERVAL_S", 2.1)
 OPENF1_BACKOFF_BASE_S: float = _env_float("OPENF1_BACKOFF_BASE_S", 2.1)
-OPENF1_SCHEDULE_TTL_S: float = _env_float("OPENF1_SCHEDULE_TTL_S", 6 * 3600.0)
-OPENF1_EMPTY_TTL_S: float = _env_float("OPENF1_EMPTY_TTL_S", 1800.0)
+OPENF1_SCHEDULE_TTL_S: float = _env_float("OPENF1_SCHEDULE_TTL_S", 300.0)
+OPENF1_EMPTY_TTL_S: float = _env_float("OPENF1_EMPTY_TTL_S", 60.0)
 OPENF1_TELEMETRY_CHUNK_S: int = _env_int("OPENF1_TELEMETRY_CHUNK_S", 600)
 
 # Free live race feed (unauthenticated SignalR). Used by Stage 2.

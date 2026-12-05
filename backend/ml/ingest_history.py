@@ -27,16 +27,18 @@ from __future__ import annotations
 import argparse
 import logging
 import re
-from datetime import date
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+import unicodedata
 
 import numpy as np
 import pandas as pd
 
 import config
 from clients.jolpica_client import JolpicaClient, JolpicaError, parse_lap_time
-from clients.openf1_client import OpenF1Client, OpenF1Error
+from clients.openf1_client import OpenF1Client, OpenF1Error, parse_iso_datetime
 from ml.features import (
     IN_RACE_RAW_COLUMNS,
     RAW_PRE_RACE_COLUMNS,
@@ -199,25 +201,67 @@ def build_race_rows(
     return rows
 
 
+def _call_maybe_uncached(fn: Any, *args: Any, use_cache: bool = True, **kwargs: Any) -> Any:
+    """Forward ``use_cache=False`` when supported while staying compatible with minimal test stubs."""
+    if use_cache:
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, use_cache=False, **kwargs)
+    except TypeError:
+        return fn(*args, **kwargs)
+
+
 def fetch_race_rows(
-    jolpica: JolpicaClient, season: int, round_number: int
+    jolpica: JolpicaClient,
+    season: int,
+    round_number: int,
+    *,
+    openf1: Optional[OpenF1Client] = None,
+    history: Optional[pd.DataFrame] = None,
+    use_cache: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Driver rows for one race; works before *and* after the race is run."""
+    """Driver rows for one race (Jolpica primary, OpenF1 Qualifying fallback when empty)."""
     # The three Jolpica lookups are independent: overlap their network latency.
     from concurrent.futures import ThreadPoolExecutor
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        f_meta = pool.submit(jolpica.get_race, season, round_number)
-        f_res = pool.submit(jolpica.get_race_results, season, round_number)
-        f_q = pool.submit(jolpica.get_qualifying_results, season, round_number)
-        meta, results_races, quali_races = f_meta.result(), f_res.result(), f_q.result()
+    meta: Optional[Mapping[str, Any]] = None
+    results_races: List[Dict[str, Any]] = []
+    quali_races: List[Dict[str, Any]] = []
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_meta = pool.submit(jolpica.get_race, season, round_number)
+            f_res = pool.submit(
+                _call_maybe_uncached, jolpica.get_race_results, season, round_number, use_cache=use_cache
+            )
+            f_q = pool.submit(
+                _call_maybe_uncached, jolpica.get_qualifying_results, season, round_number, use_cache=use_cache
+            )
+            meta, results_races, quali_races = f_meta.result(), f_res.result(), f_q.result()
+    except JolpicaError as exc:
+        if openf1 is None:
+            raise
+        LOGGER.warning("Jolpica lookup failed for %s R%s (%s); trying OpenF1 fallback", season, round_number, exc)
+
     if meta is None:
         meta = (results_races or quali_races or [None])[0]
-    if meta is None:
-        return []
+
     results = results_races[0].get("Results", []) if results_races else []
     qualifying = quali_races[0].get("QualifyingResults", []) if quali_races else []
-    return build_race_rows(meta, results, qualifying)
+    if meta is not None and (results or qualifying):
+        return build_race_rows(meta, results, qualifying)
+
+    if openf1 is not None:
+        fallback = fetch_openf1_qualifying_race_data(
+            openf1,
+            season,
+            round_number,
+            race_meta=meta,
+            history=history,
+            use_cache=use_cache,
+        )
+        if fallback is not None and fallback.rows:
+            return fallback.rows
+    return []
 
 
 def build_pre_race_dataset(
@@ -285,11 +329,681 @@ def match_session_to_race_date(
     return best
 
 
+_OPENF1_TEAM_TO_CONSTRUCTOR_ID: Dict[str, str] = {
+    "red bull racing": "red_bull",
+    "oracle red bull racing": "red_bull",
+    "red bull": "red_bull",
+    "mclaren": "mclaren",
+    "ferrari": "ferrari",
+    "scuderia ferrari": "ferrari",
+    "mercedes": "mercedes",
+    "aston martin": "aston_martin",
+    "alpine": "alpine",
+    "alpine f1 team": "alpine",
+    "bwt alpine f1 team": "alpine",
+    "williams": "williams",
+    "haas": "haas",
+    "haas f1 team": "haas",
+    "moneygram haas f1 team": "haas",
+    "racing bulls": "rb",
+    "rb": "rb",
+    "rb f1 team": "rb",
+    "visa cash app rb": "rb",
+    "visa cash app racing bulls": "rb",
+    "alphatauri": "alphatauri",
+    "scuderia alphatauri": "alphatauri",
+    "audi": "audi",
+    "kick sauber": "sauber",
+    "stake f1 team kick sauber": "sauber",
+    "sauber": "sauber",
+    "alfa romeo": "alfa",
+    "cadillac": "cadillac",
+    "cadillac f1 team": "cadillac",
+}
+
+_CIRCUIT_SLUG_TO_JOLPICA_ID: Dict[str, str] = {
+    "lusail": "losail",
+    "monte_carlo": "monaco",
+    "las_vegas": "vegas",
+    "mexico_city": "rodriguez",
+    "austin": "americas",
+    "montreal": "villeneuve",
+    "barcelona": "catalunya",
+    "spielberg": "red_bull_ring",
+    "melbourne": "albert_park",
+    "sakhir": "bahrain",
+}
+
+
+@dataclass
+class OpenF1QualifyingRace:
+    """Normalized pre-race driver rows built from OpenF1 Qualifying fallback."""
+
+    rows: List[Dict[str, Any]]
+    meeting_key: Optional[int] = None
+    session_key: Optional[int] = None
+    quali_session_key: Optional[int] = None
+    rotation_deg: Optional[float] = None
+    team_colours: Dict[int, str] = field(default_factory=dict)
+    grid_source: str = "openf1_qualifying"
+
+
+def _ascii_slug(value: Any) -> str:
+    text = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
+def _safe_iso_utc(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return parse_iso_datetime(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _clean_hex_colour(value: Any) -> Optional[str]:
+    if not value:
+        return None
+    cleaned = str(value).strip().lstrip("#").upper()
+    if len(cleaned) == 6 and all(ch in "0123456789ABCDEF" for ch in cleaned):
+        return cleaned
+    return None
+
+
+def _format_openf1_driver_name(drv_meta: Mapping[str, Any], fallback: str) -> str:
+    first = str(drv_meta.get("first_name") or "").strip()
+    last = str(drv_meta.get("last_name") or "").strip()
+    if first or last:
+        return f"{first} {last}".strip()
+    raw = str(drv_meta.get("full_name") or "").strip()
+    if raw:
+        parts = [tok.title() if tok.isupper() and len(tok) > 1 else tok for tok in raw.split()]
+        return " ".join(parts)
+    return fallback
+
+
+def _parse_quali_durations(
+    raw_duration: Any,
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    """Extract ``(q1_s, q2_s, q3_s, quali_best_s)`` from OpenF1 ``session_result.duration``."""
+    def _lap_val(item: Any) -> Optional[float]:
+        parsed = parse_lap_time(item)
+        if parsed is None or not np.isfinite(parsed) or parsed <= 10.0:
+            return None
+        return float(parsed)
+
+    q1 = q2 = q3 = None
+    if isinstance(raw_duration, (list, tuple)):
+        if len(raw_duration) > 0:
+            q1 = _lap_val(raw_duration[0])
+        if len(raw_duration) > 1:
+            q2 = _lap_val(raw_duration[1])
+        if len(raw_duration) > 2:
+            q3 = _lap_val(raw_duration[2])
+    else:
+        q1 = _lap_val(raw_duration)
+    valid = [t for t in (q1, q2, q3) if t is not None]
+    return q1, q2, q3, (min(valid) if valid else None)
+
+
+def _canonical_constructor_id(
+    team_name: Optional[str],
+    history: Optional[pd.DataFrame],
+    fallback_cid: Optional[str] = None,
+) -> str:
+    norm = re.sub(r"\s+", " ", str(team_name or "").strip().lower())
+    mapped: Optional[str] = None
+    if norm:
+        mapped = _OPENF1_TEAM_TO_CONSTRUCTOR_ID.get(norm)
+        if mapped is None:
+            for needle, cid in (
+                ("racing bulls", "rb"),
+                ("red bull", "red_bull"),
+                ("aston martin", "aston_martin"),
+                ("mclaren", "mclaren"),
+                ("ferrari", "ferrari"),
+                ("mercedes", "mercedes"),
+                ("williams", "williams"),
+                ("haas", "haas"),
+                ("alpine", "alpine"),
+                ("cadillac", "cadillac"),
+                ("audi", "audi"),
+                ("sauber", "sauber"),
+                ("alphatauri", "alphatauri"),
+                ("alfa romeo", "alfa"),
+            ):
+                if needle in norm:
+                    mapped = cid
+                    break
+
+    slug = _ascii_slug(team_name)
+    if history is not None and not history.empty and "constructor_id" in history.columns:
+        known_cids = {str(x) for x in history["constructor_id"].dropna().unique()}
+        if mapped and mapped in known_cids:
+            return mapped
+        if slug and slug in known_cids:
+            return slug
+        if norm and "constructor_name" in history.columns:
+            match = history[history["constructor_name"].astype(str).str.strip().str.lower() == norm]
+            if not match.empty and pd.notna(match["constructor_id"].iloc[-1]):
+                return str(match["constructor_id"].iloc[-1])
+
+    if mapped:
+        return mapped
+    if fallback_cid:
+        return fallback_cid
+    return slug or "unknown_team"
+
+
+def resolve_openf1_driver_and_team(
+    driver_number: int,
+    drv_meta: Mapping[str, Any],
+    season: int,
+    history: Optional[pd.DataFrame] = None,
+) -> Dict[str, Any]:
+    """Match an OpenF1 driver entry cleanly against ``pre_race_raw`` history."""
+    acronym = str(drv_meta.get("name_acronym") or drv_meta.get("code") or "").strip().upper()
+    last_slug = _ascii_slug(drv_meta.get("last_name"))
+    hist_row: Optional[pd.Series] = None
+
+    if history is not None and not history.empty:
+        ordered = history.sort_values(["season", "round"], kind="mergesort")
+        same_season = ordered[ordered["season"] == int(season)]
+        num_col = pd.to_numeric(ordered["driver_number"], errors="coerce")
+        same_num_col = pd.to_numeric(same_season["driver_number"], errors="coerce")
+
+        if acronym and not same_season.empty:
+            hit = same_season[same_season["driver_code"].astype(str).str.upper() == acronym]
+            if not hit.empty:
+                hist_row = hit.iloc[-1]
+        if hist_row is None and not same_season.empty:
+            hit = same_season[same_num_col == int(driver_number)]
+            if not hit.empty:
+                hist_row = hit.iloc[-1]
+        if hist_row is None and acronym:
+            hit = ordered[ordered["driver_code"].astype(str).str.upper() == acronym]
+            if not hit.empty:
+                if last_slug:
+                    by_last = hit[
+                        hit["driver_id"].astype(str).str.lower().str.contains(last_slug, regex=False)
+                    ]
+                    if not by_last.empty:
+                        hit = by_last
+                hist_row = hit.iloc[-1]
+        if hist_row is None and last_slug:
+            hit = ordered[ordered["driver_id"].astype(str).str.lower() == last_slug]
+            if not hit.empty:
+                hist_row = hit.iloc[-1]
+        if hist_row is None and not acronym:
+            hit = ordered[num_col == int(driver_number)]
+            if not hit.empty:
+                hist_row = hit.iloc[-1]
+
+    if not acronym:
+        if hist_row is not None and pd.notna(hist_row.get("driver_code")):
+            acronym = str(hist_row["driver_code"]).strip().upper()
+        elif last_slug:
+            acronym = last_slug[:3].upper()
+        else:
+            acronym = f"D{int(driver_number):02d}"
+
+    if hist_row is not None and pd.notna(hist_row.get("driver_id")):
+        driver_id = str(hist_row["driver_id"])
+    else:
+        driver_id = last_slug or _ascii_slug(drv_meta.get("full_name")) or acronym.lower()
+
+    hist_name = (
+        str(hist_row["driver_name"]).strip()
+        if hist_row is not None and pd.notna(hist_row.get("driver_name"))
+        else ""
+    )
+    formatted_openf1_name = _format_openf1_driver_name(drv_meta, acronym)
+    driver_name = hist_name if len(hist_name) > 3 else formatted_openf1_name
+
+    raw_team_name = str(drv_meta.get("team_name") or "").strip()
+    hist_cid = (
+        str(hist_row["constructor_id"])
+        if hist_row is not None and pd.notna(hist_row.get("constructor_id"))
+        else None
+    )
+    hist_cname = (
+        str(hist_row["constructor_name"]).strip()
+        if hist_row is not None and pd.notna(hist_row.get("constructor_name"))
+        else ""
+    )
+    constructor_id = _canonical_constructor_id(raw_team_name, history, fallback_cid=hist_cid)
+    constructor_name = raw_team_name or hist_cname or "Unknown Team"
+
+    return {
+        "driver_id": driver_id,
+        "driver_code": acronym,
+        "driver_number": int(driver_number),
+        "driver_name": driver_name,
+        "constructor_id": constructor_id,
+        "constructor_name": constructor_name,
+    }
+
+
+def is_openf1_quali_session_complete(
+    openf1: OpenF1Client,
+    quali_session: Mapping[str, Any],
+    *,
+    now_utc: Optional[datetime] = None,
+    use_cache: bool = True,
+    require_results: bool = False,
+) -> bool:
+    """True when an OpenF1 Qualifying session has ended or already published ``session_result``."""
+    now = now_utc or datetime.now(timezone.utc)
+    q_sk = _int_or_none(quali_session.get("session_key"))
+    end_dt = _safe_iso_utc(quali_session.get("date_end"))
+    start_dt = _safe_iso_utc(quali_session.get("date_start"))
+    ended = end_dt is not None and end_dt <= now
+    started = start_dt is None or start_dt <= now
+    if not ended and not started:
+        return False
+
+    has_results = False
+    if q_sk is not None:
+        try:
+            rows = _call_maybe_uncached(openf1.get_session_result, q_sk, use_cache=use_cache)
+            if not rows and ended and use_cache:
+                # Bypass any pre-finish empty cache once Qualifying's scheduled end time has passed.
+                rows = _call_maybe_uncached(openf1.get_session_result, q_sk, use_cache=False)
+            has_results = bool(rows)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("OpenF1 session_result check failed for %s: %s", q_sk, exc)
+            has_results = False
+
+    if require_results:
+        return has_results
+    return ended or has_results
+
+
+def _openf1_quali_by_round(
+    openf1: OpenF1Client,
+    season: int,
+    *,
+    schedule: Optional[Sequence[Mapping[str, Any]]] = None,
+    use_cache: bool = True,
+) -> Tuple[Dict[int, Mapping[str, Any]], Dict[int, Mapping[str, Any]], Dict[int, Mapping[str, Any]]]:
+    """Map 1-based season rounds to ``(meeting_by_round, quali_by_round, race_by_round)``."""
+    races = _call_maybe_uncached(openf1.list_races, int(season), use_cache=use_cache)
+    valid_mks = {_int_or_none(m.get("meeting_key")) for m in races} - {None}
+
+    all_quali = _call_maybe_uncached(
+        openf1.get_sessions, year=int(season), session_name="Qualifying", use_cache=use_cache
+    )
+    quali_sessions = [
+        s
+        for s in all_quali
+        if str(s.get("session_name") or "").strip().lower() == "qualifying"
+        and (not valid_mks or _int_or_none(s.get("meeting_key")) in valid_mks)
+    ]
+
+    all_race = _call_maybe_uncached(
+        openf1.get_sessions, year=int(season), session_name="Race", use_cache=use_cache
+    )
+    race_sessions = [
+        s
+        for s in all_race
+        if str(s.get("session_name") or "").strip().lower() == "race"
+        and (not valid_mks or _int_or_none(s.get("meeting_key")) in valid_mks)
+    ]
+
+    meeting_by_mk = {int(m["meeting_key"]): m for m in races if _int_or_none(m.get("meeting_key")) is not None}
+    quali_by_mk = {
+        int(s["meeting_key"]): s for s in quali_sessions if _int_or_none(s.get("meeting_key")) is not None
+    }
+    race_by_mk = {
+        int(s["meeting_key"]): s for s in race_sessions if _int_or_none(s.get("meeting_key")) is not None
+    }
+
+    meeting_by_round: Dict[int, Mapping[str, Any]] = {}
+    quali_by_round: Dict[int, Mapping[str, Any]] = {}
+    race_by_round: Dict[int, Mapping[str, Any]] = {}
+
+    if schedule:
+        for entry in schedule:
+            rnd = _int_or_none(entry.get("round"))
+            if rnd is None:
+                continue
+            mk = _int_or_none(entry.get("meeting_key"))
+            rdate = entry.get("date") or entry.get("date_start")
+            if mk is None:
+                matched_r = match_session_to_race_date(race_sessions, rdate)
+                mk = _int_or_none(matched_r.get("meeting_key")) if matched_r else None
+            if mk is None:
+                matched_q = match_session_to_race_date(quali_sessions, rdate, tolerance_days=2)
+                mk = _int_or_none(matched_q.get("meeting_key")) if matched_q else None
+            if mk is None and 1 <= rnd <= len(races):
+                mk = _int_or_none(races[rnd - 1].get("meeting_key"))
+            if mk is not None:
+                if mk in meeting_by_mk:
+                    meeting_by_round[rnd] = meeting_by_mk[mk]
+                if mk in quali_by_mk:
+                    quali_by_round[rnd] = quali_by_mk[mk]
+                if mk in race_by_mk:
+                    race_by_round[rnd] = race_by_mk[mk]
+
+    for idx, meeting in enumerate(races, start=1):
+        mk = _int_or_none(meeting.get("meeting_key"))
+        if mk is None:
+            continue
+        meeting_by_round.setdefault(idx, meeting)
+        if mk in quali_by_mk:
+            quali_by_round.setdefault(idx, quali_by_mk[mk])
+        if mk in race_by_mk:
+            race_by_round.setdefault(idx, race_by_mk[mk])
+
+    if not races and quali_sessions:
+        for idx, qs in enumerate(quali_sessions, start=1):
+            quali_by_round.setdefault(idx, qs)
+            mk = _int_or_none(qs.get("meeting_key"))
+            if mk is not None and mk in race_by_mk:
+                race_by_round.setdefault(idx, race_by_mk[mk])
+
+    return meeting_by_round, quali_by_round, race_by_round
+
+
+def find_openf1_qualified_rounds(
+    openf1: OpenF1Client,
+    season: int,
+    *,
+    exclude_rounds: Optional[Set[int]] = None,
+    schedule: Optional[Sequence[Mapping[str, Any]]] = None,
+    now_utc: Optional[datetime] = None,
+    use_cache: bool = True,
+    require_results: bool = False,
+) -> Set[int]:
+    """Return round numbers in ``season`` (not in ``exclude_rounds``) whose Qualifying is done on OpenF1."""
+    if int(season) < config.IN_RACE_START_SEASON:
+        return set()
+    skip = set(exclude_rounds or ())
+    try:
+        _, quali_by_round, _ = _openf1_quali_by_round(
+            openf1, int(season), schedule=schedule, use_cache=use_cache
+        )
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("OpenF1 qualifying session lookup unavailable for %s: %s", season, exc)
+        return set()
+
+    qualified: Set[int] = set()
+    for rnd, q_sess in sorted(quali_by_round.items()):
+        if rnd in skip:
+            continue
+        if is_openf1_quali_session_complete(
+            openf1,
+            q_sess,
+            now_utc=now_utc,
+            use_cache=use_cache,
+            require_results=require_results,
+        ):
+            qualified.add(int(rnd))
+    return qualified
+
+
+def fetch_openf1_qualifying_race_data(
+    openf1: OpenF1Client,
+    season: int,
+    round_number: int,
+    *,
+    race_meta: Optional[Mapping[str, Any]] = None,
+    history: Optional[pd.DataFrame] = None,
+    now_utc: Optional[datetime] = None,
+    use_cache: bool = True,
+) -> Optional[OpenF1QualifyingRace]:
+    """Build ``RAW_PRE_RACE_COLUMNS`` rows from OpenF1 Qualifying when Jolpica is empty."""
+    if int(season) < config.IN_RACE_START_SEASON:
+        return None
+    try:
+        sched = [race_meta] if race_meta is not None else None
+        meeting_by_round, quali_by_round, race_by_round = _openf1_quali_by_round(
+            openf1, int(season), schedule=sched, use_cache=use_cache
+        )
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("OpenF1 qualifying fallback lookup failed for %s R%s: %s", season, round_number, exc)
+        return None
+
+    rnd = int(round_number)
+    meeting = meeting_by_round.get(rnd) or {}
+    q_sess = quali_by_round.get(rnd)
+    r_sess = race_by_round.get(rnd)
+    if q_sess is None and r_sess is None:
+        return None
+
+    meeting_key = (
+        _int_or_none((q_sess or {}).get("meeting_key"))
+        or _int_or_none((r_sess or {}).get("meeting_key"))
+        or _int_or_none(meeting.get("meeting_key"))
+    )
+    q_sk = _int_or_none(q_sess.get("session_key")) if q_sess else None
+    r_sk = _int_or_none(r_sess.get("session_key")) if r_sess else None
+
+    now = now_utc or datetime.now(timezone.utc)
+    quali_results: List[Dict[str, Any]] = []
+    if q_sk is not None and q_sess is not None:
+        end_dt = _safe_iso_utc(q_sess.get("date_end"))
+        start_dt = _safe_iso_utc(q_sess.get("date_start"))
+        ended = end_dt is not None and end_dt <= now
+        started = start_dt is None or start_dt <= now
+        if ended or started:
+            try:
+                quali_results = list(
+                    _call_maybe_uncached(openf1.get_session_result, q_sk, use_cache=use_cache)
+                )
+                if not quali_results and ended and use_cache:
+                    quali_results = list(
+                        _call_maybe_uncached(openf1.get_session_result, q_sk, use_cache=False)
+                    )
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("OpenF1 qualifying session_result unavailable for %s: %s", q_sk, exc)
+
+    starting_grid_rows: List[Dict[str, Any]] = []
+    if r_sk is not None:
+        try:
+            starting_grid_rows = list(
+                _call_maybe_uncached(openf1.get_starting_grid, r_sk, use_cache=use_cache)
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("OpenF1 starting_grid unavailable for %s: %s", r_sk, exc)
+
+    if not quali_results and not starting_grid_rows:
+        return None
+
+    drivers_raw: List[Dict[str, Any]] = []
+    for candidate_sk in (q_sk, r_sk):
+        if candidate_sk is None:
+            continue
+        try:
+            drivers_raw = list(
+                _call_maybe_uncached(openf1.get_drivers, candidate_sk, use_cache=use_cache)
+            )
+            if drivers_raw:
+                break
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("OpenF1 drivers unavailable for %s: %s", candidate_sk, exc)
+
+    drivers_by_num: Dict[int, Mapping[str, Any]] = {}
+    team_colours: Dict[int, str] = {}
+    for d in drivers_raw:
+        dn = _int_or_none(d.get("driver_number"))
+        if dn is not None:
+            drivers_by_num[dn] = d
+            hex_col = _clean_hex_colour(d.get("team_colour"))
+            if hex_col:
+                team_colours[dn] = hex_col
+
+    official_grid: Dict[int, int] = {}
+    for g_row in starting_grid_rows:
+        dn = _int_or_none(g_row.get("driver_number"))
+        pos = _int_or_none(g_row.get("position"))
+        if dn is not None and pos is not None:
+            official_grid[dn] = pos
+
+    fp_stats = (
+        fetch_meeting_fp_stats(openf1, int(meeting_key), use_cache=use_cache)
+        if meeting_key is not None
+        else {}
+    )
+
+    rotation_deg: Optional[float] = None
+    if meeting_key is not None:
+        try:
+            rotation_deg = openf1.get_circuit_rotation(int(meeting_key))
+        except Exception:  # noqa: BLE001
+            rotation_deg = None
+
+    # Resolve race metadata (prefer Jolpica calendar metadata for exact circuit_id continuity)
+    circuit_block = (race_meta or {}).get("Circuit") or {}
+    gp_name = str(
+        (race_meta or {}).get("raceName")
+        or meeting.get("meeting_name")
+        or (r_sess or q_sess or {}).get("location")
+        or f"Round {rnd}"
+    )
+    circuit_name = str(
+        circuit_block.get("circuitName")
+        or (r_sess or q_sess or {}).get("circuit_short_name")
+        or meeting.get("circuit_short_name")
+        or (r_sess or q_sess or {}).get("location")
+        or "Circuit"
+    )
+    circuit_id: Optional[str] = circuit_block.get("circuitId")
+    if not circuit_id:
+        try:
+            from server.circuits import resolve_circuit_2d
+
+            c2d = resolve_circuit_2d(
+                circuit_key=(r_sess or q_sess or {}).get("circuit_key") or meeting.get("circuit_key"),
+                name=circuit_name,
+                grand_prix=gp_name,
+            )
+            if c2d and c2d.get("slug"):
+                slug = str(c2d["slug"])
+                circuit_id = _CIRCUIT_SLUG_TO_JOLPICA_ID.get(slug, slug)
+        except Exception:  # noqa: BLE001
+            circuit_id = None
+
+    raw_date = (
+        (race_meta or {}).get("date")
+        or ((r_sess or {}).get("date_start") or "")[:10]
+        or ((q_sess or {}).get("date_start") or "")[:10]
+        or None
+    )
+
+    # Parse & sort qualifying rows (handling position=None DNQ/DNS cleanly at the back)
+    parsed_entries: List[Dict[str, Any]] = []
+    seen_numbers: Set[int] = set()
+    for sr in quali_results:
+        dn = _int_or_none(sr.get("driver_number"))
+        if dn is None or dn in seen_numbers:
+            continue
+        seen_numbers.add(dn)
+        pos = _int_or_none(sr.get("position"))
+        q1, q2, q3, best_s = _parse_quali_durations(sr.get("duration"))
+        parsed_entries.append(
+            {
+                "driver_number": dn,
+                "raw_pos": pos if (pos is not None and pos > 0) else None,
+                "q1_s": q1,
+                "q2_s": q2,
+                "q3_s": q3,
+                "quali_best_s": best_s,
+            }
+        )
+
+    # Include any starter present in starting_grid that was omitted from session_result
+    for dn, g_pos in sorted(official_grid.items(), key=lambda kv: (kv[1], kv[0])):
+        if dn not in seen_numbers:
+            seen_numbers.add(dn)
+            parsed_entries.append(
+                {
+                    "driver_number": dn,
+                    "raw_pos": g_pos if not quali_results and g_pos > 0 else None,
+                    "q1_s": None,
+                    "q2_s": None,
+                    "q3_s": None,
+                    "quali_best_s": None,
+                }
+            )
+
+    if not parsed_entries:
+        return None
+
+    parsed_entries.sort(
+        key=lambda e: (
+            0 if e["raw_pos"] is not None else 1,
+            e["raw_pos"] if e["raw_pos"] is not None else 999,
+            e["quali_best_s"] if e["quali_best_s"] is not None else float("inf"),
+            e["driver_number"],
+        )
+    )
+
+    use_official_grid = len(official_grid) >= max(2, len(parsed_entries) // 2)
+    rows: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(parsed_entries, start=1):
+        dn = int(entry["driver_number"])
+        quali_pos = int(entry["raw_pos"]) if entry["raw_pos"] is not None else idx
+        grid_pos = int(official_grid[dn]) if (use_official_grid and dn in official_grid) else quali_pos
+        identity = resolve_openf1_driver_and_team(
+            dn, drivers_by_num.get(dn, {}), int(season), history=history
+        )
+        fp = fp_stats.get(dn, {})
+        rows.append(
+            {
+                "season": int(season),
+                "round": rnd,
+                "race_name": gp_name,
+                "circuit_id": circuit_id,
+                "circuit_name": circuit_name,
+                "race_date": raw_date,
+                "driver_id": identity["driver_id"],
+                "driver_code": identity["driver_code"],
+                "driver_number": dn,
+                "driver_name": identity["driver_name"],
+                "constructor_id": identity["constructor_id"],
+                "constructor_name": identity["constructor_name"],
+                "grid": grid_pos,
+                "quali_position": quali_pos,
+                "q1_s": entry["q1_s"],
+                "q2_s": entry["q2_s"],
+                "q3_s": entry["q3_s"],
+                "quali_best_s": entry["quali_best_s"],
+                "fp_best_pos": fp.get("fp_best_pos"),
+                "fp_avg_pos": fp.get("fp_avg_pos"),
+                "fp_gap_to_best_pct": fp.get("fp_gap_to_best_pct"),
+                "fp_total_laps": fp.get("fp_total_laps"),
+                "finish_position": None,
+                "position_text": None,
+                "status": None,
+                "points": None,
+                "laps_completed": None,
+                "won": None,
+                "podium": None,
+                "is_podium": None,
+                "dnf": None,
+                "completed": False,
+            }
+        )
+
+    return OpenF1QualifyingRace(
+        rows=rows,
+        meeting_key=meeting_key,
+        session_key=r_sk if r_sk is not None else q_sk,
+        quali_session_key=q_sk,
+        rotation_deg=rotation_deg,
+        team_colours=team_colours,
+        grid_source="openf1_qualifying",
+    )
+
+
 def fetch_meeting_fp_stats(
     openf1: OpenF1Client,
     meeting_key: int,
     *,
     fp_session_keys: Optional[Set[int]] = None,
+    use_cache: bool = True,
 ) -> Dict[int, Dict[str, float]]:
     """Aggregate Free Practice (FP1/FP2/FP3) classification & pace stats per driver.
 
@@ -299,15 +1013,27 @@ def fetch_meeting_fp_stats(
     """
     try:
         if fp_session_keys is None:
-            fp_sessions = openf1.get_sessions(meeting_key=int(meeting_key), session_type="Practice")
+            fp_sessions = _call_maybe_uncached(
+                openf1.get_sessions,
+                meeting_key=int(meeting_key),
+                session_type="Practice",
+                use_cache=use_cache,
+            )
             fp_session_keys = {
                 int(s["session_key"])
                 for s in fp_sessions
                 if _int_or_none(s.get("session_key")) is not None
+                and (
+                    str(s.get("session_type") or "").strip().lower() in {"", "practice"}
+                    and "qualifying" not in str(s.get("session_name") or "").lower()
+                    and str(s.get("session_name") or "").strip().lower() != "race"
+                )
             }
         if not fp_session_keys:
             return {}
-        results = openf1.get("session_result", {"meeting_key": int(meeting_key)})
+        results = _call_maybe_uncached(
+            openf1.get, "session_result", {"meeting_key": int(meeting_key)}, use_cache=use_cache
+        )
     except Exception as exc:  # noqa: BLE001
         LOGGER.debug("OpenF1 FP stats unavailable for meeting %s: %s", meeting_key, exc)
         return {}

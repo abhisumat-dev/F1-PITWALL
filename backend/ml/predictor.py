@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 import config
-from clients.jolpica_client import JolpicaClient
+from clients.jolpica_client import JolpicaClient, JolpicaError
 from clients.openf1_client import OpenF1Client
 from ml.features import (
     TRACK_STATE_CODES,
@@ -37,9 +37,12 @@ from ml.features import (
     normalize_to_percent,
 )
 from ml.ingest_history import (
+    _call_maybe_uncached,
     build_pre_race_dataset,
     fetch_meeting_fp_stats,
+    fetch_openf1_qualifying_race_data,
     fetch_race_rows,
+    find_openf1_qualified_rounds,
     match_session_to_race_date,
 )
 
@@ -93,6 +96,7 @@ class RaceContext:
     meeting_key: Optional[int] = None
     session_key: Optional[int] = None
     rotation_deg: Optional[float] = None
+    team_colours: Dict[int, str] = field(default_factory=dict)
 
 
 def _now_iso() -> str:
@@ -241,13 +245,58 @@ class RacePredictor:
     # ------------------------------------------------------------------ #
     # Race lookup
     # ------------------------------------------------------------------ #
-    def latest_qualified_round(self, season: Optional[int] = None) -> Tuple[int, int]:
-        """Most recent ``(season, round)`` that has qualifying results."""
+    def latest_qualified_round(
+        self, season: Optional[int] = None, *, refresh: bool = False
+    ) -> Tuple[int, int]:
+        """Most recent ``(season, round)`` that has qualifying results (Jolpica first, then OpenF1)."""
         start = season or config.current_season()
         for candidate in (start, start - 1):
-            races = [r for r in self.jolpica.get_qualifying_results(candidate) if r.get("QualifyingResults")]
-            if races:
-                return candidate, int(races[-1]["round"])
+            j_rounds: set[int] = set()
+            try:
+                races = _call_maybe_uncached(
+                    self.jolpica.get_qualifying_results, candidate, use_cache=not refresh
+                )
+                j_rounds = {
+                    int(r["round"])
+                    for r in races
+                    if r.get("QualifyingResults") and _int_or_none(r.get("round")) is not None
+                }
+            except JolpicaError as exc:
+                LOGGER.warning("Jolpica qualifying lookup failed for %s: %s", candidate, exc)
+
+            schedule: Optional[List[Dict[str, Any]]] = None
+            max_sched_round: Optional[int] = None
+            try:
+                schedule = _call_maybe_uncached(
+                    self.jolpica.get_schedule, candidate, use_cache=not refresh
+                )
+                if schedule:
+                    max_sched_round = max(
+                        (int(r["round"]) for r in schedule if _int_or_none(r.get("round")) is not None),
+                        default=None,
+                    )
+            except Exception:  # noqa: BLE001
+                schedule = None
+
+            all_rounds = set(j_rounds)
+            # Check OpenF1 Qualifying fallback whenever Jolpica is missing one or more scheduled rounds.
+            if int(candidate) >= config.IN_RACE_START_SEASON and (
+                not j_rounds
+                or max_sched_round is None
+                or max(j_rounds) < max_sched_round
+            ):
+                openf1_rounds = find_openf1_qualified_rounds(
+                    self.openf1,
+                    int(candidate),
+                    exclude_rounds=j_rounds,
+                    schedule=schedule,
+                    use_cache=not refresh,
+                    require_results=True,
+                )
+                all_rounds |= openf1_rounds
+
+            if all_rounds:
+                return int(candidate), int(max(all_rounds))
         raise PredictionError("No qualifying results found for the current or previous season.")
 
     def _resolve_openf1(self, season: int, race_date: Optional[str]) -> Dict[str, Any]:
@@ -291,36 +340,84 @@ class RacePredictor:
     # Pre-race (post-qualifying)
     # ------------------------------------------------------------------ #
     def build_race_context(
-        self, season: int, round_number: int, *, use_openf1: bool = True
+        self,
+        season: int,
+        round_number: int,
+        *,
+        use_openf1: bool = True,
+        refresh: bool = False,
     ) -> RaceContext:
-        """Assemble pre-race features for every driver on the grid."""
-        rows = fetch_race_rows(self.jolpica, season, round_number)
-        if not rows:
-            raise PredictionError(f"No qualifying or result data for {season} round {round_number}.")
-        race = pd.DataFrame(rows)
-        completed = bool(race["completed"].astype(bool).any())
-        grid_source = "jolpica_results" if completed else "jolpica_qualifying"
+        """Assemble pre-race features for every driver on the grid (Jolpica first, then OpenF1)."""
+        rows: List[Dict[str, Any]] = []
+        try:
+            rows = fetch_race_rows(
+                self.jolpica, season, round_number, use_cache=not refresh
+            )
+        except JolpicaError as exc:
+            if not use_openf1:
+                raise
+            LOGGER.warning("Jolpica race rows unavailable for %s R%s: %s", season, round_number, exc)
 
         extra: Dict[str, Any] = {}
-        if use_openf1:
-            extra = self._resolve_openf1(season, str(race["race_date"].iloc[0]))
-            numbers = pd.to_numeric(race["driver_number"], errors="coerce")
-            if not completed:
-                official = self._openf1_grid(extra.get("session_key"))
-                if official:
-                    mapped = numbers.map(lambda n: official.get(int(n)) if pd.notna(n) else None)
-                    if mapped.notna().sum() >= max(2, len(race) // 2):
-                        race["grid"] = mapped.where(mapped.notna(), race["grid"])
-                        grid_source = "openf1_starting_grid"
-            if extra.get("meeting_key") is not None:
-                fp_stats = fetch_meeting_fp_stats(self.openf1, int(extra["meeting_key"]))
-                if fp_stats:
-                    for col in ("fp_best_pos", "fp_avg_pos", "fp_gap_to_best_pct", "fp_total_laps"):
-                        race[col] = numbers.map(
-                            lambda n, c=col: fp_stats.get(int(n), {}).get(c) if pd.notna(n) else None
-                        )
+        team_colours: Dict[int, str] = {}
+        history: Optional[pd.DataFrame] = None
 
-        history = self._load_history()
+        if rows:
+            race = pd.DataFrame(rows)
+            completed = bool(race["completed"].astype(bool).any())
+            grid_source = "jolpica_results" if completed else "jolpica_qualifying"
+
+            if use_openf1:
+                extra = self._resolve_openf1(season, str(race["race_date"].iloc[0]))
+                numbers = pd.to_numeric(race["driver_number"], errors="coerce")
+                if not completed:
+                    official = self._openf1_grid(extra.get("session_key"))
+                    if official:
+                        mapped = numbers.map(lambda n: official.get(int(n)) if pd.notna(n) else None)
+                        if mapped.notna().sum() >= max(2, len(race) // 2):
+                            race["grid"] = mapped.where(mapped.notna(), race["grid"])
+                            grid_source = "openf1_starting_grid"
+                if extra.get("meeting_key") is not None:
+                    fp_stats = fetch_meeting_fp_stats(
+                        self.openf1, int(extra["meeting_key"]), use_cache=not refresh
+                    )
+                    if fp_stats:
+                        for col in ("fp_best_pos", "fp_avg_pos", "fp_gap_to_best_pct", "fp_total_laps"):
+                            race[col] = numbers.map(
+                                lambda n, c=col: fp_stats.get(int(n), {}).get(c) if pd.notna(n) else None
+                            )
+            history = self._load_history()
+        elif use_openf1:
+            race_meta: Optional[Mapping[str, Any]] = None
+            try:
+                race_meta = self.jolpica.get_race(season, round_number)
+            except Exception:  # noqa: BLE001
+                race_meta = None
+            if self._history is not None or self.history_path.exists():
+                history = self._load_history()
+            openf1_data = fetch_openf1_qualifying_race_data(
+                self.openf1,
+                season,
+                round_number,
+                race_meta=race_meta,
+                history=history,
+                use_cache=not refresh,
+            )
+            if openf1_data is None or not openf1_data.rows:
+                raise PredictionError(f"No qualifying or result data for {season} round {round_number}.")
+            if history is None:
+                history = self._load_history()
+            race = pd.DataFrame(openf1_data.rows)
+            grid_source = openf1_data.grid_source
+            team_colours = dict(openf1_data.team_colours)
+            extra = {
+                "meeting_key": openf1_data.meeting_key,
+                "session_key": openf1_data.session_key,
+                "rotation_deg": openf1_data.rotation_deg,
+            }
+        else:
+            raise PredictionError(f"No qualifying or result data for {season} round {round_number}.")
+
         previous = history[~((history["season"] == season) & (history["round"] == round_number))]
         combined = pd.concat([previous, race], ignore_index=True, sort=False)
         featured = build_pre_race_features(combined)
@@ -342,6 +439,7 @@ class RacePredictor:
             meeting_key=extra.get("meeting_key"),
             session_key=extra.get("session_key"),
             rotation_deg=extra.get("rotation_deg"),
+            team_colours=team_colours,
         )
 
     def predict_post_quali(
@@ -351,13 +449,14 @@ class RacePredictor:
         *,
         context: Optional[RaceContext] = None,
         sequence: int = 0,
+        refresh: bool = False,
     ) -> Dict[str, Any]:
         """Return a ``post_quali_prediction`` packet (contract-valid, Top 3 Podium sorted)."""
         bundle = self._require(self._pre, "pre-race")
         if context is None:
             if season is None or round_number is None:
-                season, round_number = self.latest_qualified_round(season)
-            context = self.build_race_context(season, round_number)
+                season, round_number = self.latest_qualified_round(season, refresh=refresh)
+            context = self.build_race_context(season, round_number, refresh=refresh)
 
         table = context.features
         raw_scores = self._score(bundle, make_pre_race_x(table))
@@ -375,18 +474,20 @@ class RacePredictor:
 
         entries: List[Dict[str, Any]] = []
         for (_, row), podium_pct, win_pct in zip(table.iterrows(), podium_pcts, win_pcts):
-            entries.append(
-                {
-                    "driver_number": _int_or_none(row.get("driver_number")) or 0,
-                    "driver_code": str(row.get("driver_code") or ""),
-                    "full_name": str(row.get("driver_name") or row.get("driver_code") or ""),
-                    "team_name": str(row.get("constructor_name") or ""),
-                    "grid_position": max(1, _int_or_none(row.get("grid_position")) or 1),
-                    "podium_prob_pct": float(podium_pct),
-                    "win_prob_pct": float(win_pct),
-                    "win_probability_pct": float(win_pct),
-                }
-            )
+            dn = _int_or_none(row.get("driver_number")) or 0
+            entry_item: Dict[str, Any] = {
+                "driver_number": dn,
+                "driver_code": str(row.get("driver_code") or ""),
+                "full_name": str(row.get("driver_name") or row.get("driver_code") or ""),
+                "team_name": str(row.get("constructor_name") or ""),
+                "grid_position": max(1, _int_or_none(row.get("grid_position")) or 1),
+                "podium_prob_pct": float(podium_pct),
+                "win_prob_pct": float(win_pct),
+                "win_probability_pct": float(win_pct),
+            }
+            if dn in context.team_colours:
+                entry_item["team_colour"] = context.team_colours[dn]
+            entries.append(entry_item)
         entries.sort(key=lambda e: (-e["podium_prob_pct"], -e["win_prob_pct"], e["grid_position"]))
         for rank, entry in enumerate(entries, start=1):
             entry["rank"] = rank

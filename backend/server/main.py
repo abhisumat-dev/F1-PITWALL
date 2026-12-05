@@ -34,7 +34,7 @@ _BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -44,6 +44,12 @@ from analytics.radio_transcriber import RadioTranscriber
 from clients.jolpica_client import JolpicaClient, JolpicaError
 from clients.openf1_client import OpenF1Client, OpenF1Error
 from ml.features import normalize_podium_to_percent, normalize_to_percent
+from ml.ingest_history import (
+    _call_maybe_uncached,
+    fetch_openf1_qualifying_race_data,
+    fetch_race_rows,
+    find_openf1_qualified_rounds,
+)
 from ml.predictor import ModelNotAvailableError, PredictionError, RacePredictor
 from server.circuits import list_circuits_summary, resolve_circuit_2d
 from server.race_results import get_final_race_results
@@ -60,12 +66,13 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-# year -> (monotonic timestamp, payload); keeps the calendar instant and stable.
-_SESSIONS_CACHE: Dict[int, Any] = {}
+# (runtime_id, year) -> (monotonic timestamp, payload, ttl_s); keeps calendar fast without hiding fresh quali.
+_SESSIONS_CACHE: Dict[Any, Any] = {}
 _SESSIONS_TTL_S = 120.0
-# (season, round) -> (monotonic timestamp, packet); avoids recomputing identical forecasts.
+_SESSIONS_PENDING_TTL_S = 30.0
+# (runtime_id, season, round) -> (monotonic timestamp, packet); short TTL so newly finished rounds appear quickly.
 _POST_QUALI_CACHE: Dict[Any, Any] = {}
-_POST_QUALI_TTL_S = 90.0
+_POST_QUALI_TTL_S = 45.0
 _POST_QUALI_LOCK = threading.Lock()
 
 
@@ -130,6 +137,7 @@ class ReplayControlRequest(BaseModel):
 class PostQualiRequest(BaseModel):
     season: Optional[int] = Field(default=None, ge=2018, le=2030)
     round: Optional[int] = Field(default=None, ge=1, le=30)
+    refresh: bool = Field(default=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -266,6 +274,8 @@ class PitWallRuntime:
         self,
         season: Optional[int],
         round_number: Optional[int],
+        *,
+        refresh: bool = False,
     ) -> Dict[str, Any]:
         """Contract-valid Top-3 Podium fallback when joblib artifacts are not yet trained."""
         entries_raw: List[Dict[str, Any]] = []
@@ -279,13 +289,16 @@ class PitWallRuntime:
         meeting_key: Optional[int] = None
         session_key: Optional[int] = None
 
-        # 1. Try Jolpica qualifying / race rows first
+        # 1. Try Jolpica qualifying / race rows first (primary source)
         try:
             if season is None or round_number is None:
-                resolved_season, resolved_round = self.predictor.latest_qualified_round(season)
-            from ml.ingest_history import fetch_race_rows
+                resolved_season, resolved_round = self.predictor.latest_qualified_round(
+                    season, refresh=refresh
+                )
 
-            rows = fetch_race_rows(self.jolpica, resolved_season, resolved_round)
+            rows = fetch_race_rows(
+                self.jolpica, resolved_season, resolved_round, use_cache=not refresh
+            )
             if rows:
                 first = rows[0]
                 gp_name = str(first.get("race_name") or f"Round {resolved_round}")
@@ -307,9 +320,51 @@ class PitWallRuntime:
                         }
                     )
         except Exception as exc:  # noqa: BLE001
-            LOGGER.info("Jolpica fallback grid unavailable (%s); checking active replay/live state", exc)
+            LOGGER.info("Jolpica fallback grid unavailable (%s); trying OpenF1 qualifying", exc)
 
-        # 2. Only fall back to active replay/live packet when no explicit round was requested
+        # 2. Fall back to OpenF1 Qualifying whenever Jolpica returned 0 rows for the round
+        if not entries_raw:
+            try:
+                race_meta = None
+                try:
+                    race_meta = self.jolpica.get_race(resolved_season, resolved_round)
+                except Exception:  # noqa: BLE001
+                    race_meta = None
+                openf1_data = fetch_openf1_qualifying_race_data(
+                    self.openf1,
+                    resolved_season,
+                    resolved_round,
+                    race_meta=race_meta,
+                    use_cache=not refresh,
+                )
+                if openf1_data is not None and openf1_data.rows:
+                    first = openf1_data.rows[0]
+                    gp_name = str(first.get("race_name") or f"Round {resolved_round}")
+                    circuit_id = first.get("circuit_id")
+                    circuit_name = first.get("circuit_name") or "Circuit"
+                    rotation_deg = openf1_data.rotation_deg
+                    meeting_key = openf1_data.meeting_key
+                    session_key = openf1_data.session_key
+                    grid_source = "openf1_qualifying"
+                    for idx, row in enumerate(openf1_data.rows, start=1):
+                        dn = int(row.get("driver_number") or idx)
+                        grid_pos = int(row.get("grid") or row.get("quali_position") or idx)
+                        if grid_pos <= 0:
+                            grid_pos = len(openf1_data.rows)
+                        entry_item: Dict[str, Any] = {
+                            "driver_number": dn,
+                            "driver_code": str(row.get("driver_code") or f"D{idx:02d}"),
+                            "full_name": str(row.get("driver_name") or row.get("driver_code") or f"Driver {idx}"),
+                            "team_name": str(row.get("constructor_name") or "Unknown Team"),
+                            "grid_position": grid_pos,
+                        }
+                        if dn in openf1_data.team_colours:
+                            entry_item["team_colour"] = openf1_data.team_colours[dn]
+                        entries_raw.append(entry_item)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.info("OpenF1 qualifying fallback unavailable (%s); checking active replay/live state", exc)
+
+        # 3. Only fall back to active replay/live packet when no explicit round was requested
         if not entries_raw and round_number is None and self._latest_packet is not None:
             race = self._latest_packet.get("race") or {}
             drivers = race.get("drivers") or []
@@ -405,14 +460,17 @@ class PitWallRuntime:
         self,
         season: Optional[int] = None,
         round_number: Optional[int] = None,
+        *,
+        refresh: bool = False,
     ) -> Dict[str, Any]:
-        key = (season, round_number)
+        key = (id(self), season, round_number)
         with _POST_QUALI_LOCK:
-            hit = _POST_QUALI_CACHE.get(key)
-            if hit and (time.monotonic() - hit[0]) < _POST_QUALI_TTL_S:
-                return hit[1]
+            if not refresh:
+                hit = _POST_QUALI_CACHE.get(key)
+                if hit and (time.monotonic() - hit[0]) < _POST_QUALI_TTL_S:
+                    return hit[1]
             # Computed under the lock so simultaneous requests share one result.
-            packet = self._generate_post_quali_uncached(season, round_number)
+            packet = self._generate_post_quali_uncached(season, round_number, refresh=refresh)
             _POST_QUALI_CACHE[key] = (time.monotonic(), packet)
             return packet
 
@@ -420,12 +478,16 @@ class PitWallRuntime:
         self,
         season: Optional[int] = None,
         round_number: Optional[int] = None,
+        *,
+        refresh: bool = False,
     ) -> Dict[str, Any]:
         try:
-            packet = self.predictor.predict_post_quali(season=season, round_number=round_number)
+            packet = self.predictor.predict_post_quali(
+                season=season, round_number=round_number, refresh=refresh
+            )
         except (ModelNotAvailableError, PredictionError, JolpicaError) as exc:
             LOGGER.info("Using post-quali fallback (%s)", exc)
-            packet = self._fallback_post_quali_packet(season, round_number)
+            packet = self._fallback_post_quali_packet(season, round_number, refresh=refresh)
 
         # Enrich circuit block with official 2D geometry if matched
         circ = packet.get("circuit") or {}
@@ -534,11 +596,17 @@ def create_app(
 
     @app.get("/api/sessions")
     async def api_sessions(
+        response: Response,
         year: int = Query(default=2026, ge=2023, le=2030),
+        refresh: bool = Query(default=False),
     ) -> Dict[str, Any]:
-        cached = _SESSIONS_CACHE.get(year)
-        if cached and (time.monotonic() - cached[0]) < _SESSIONS_TTL_S:
-            return cached[1]
+        response.headers["Cache-Control"] = "no-store"
+        cache_key = (id(rt), year)
+        cached = _SESSIONS_CACHE.get(cache_key)
+        if not refresh and cached:
+            ttl_s = cached[2] if len(cached) > 2 else _SESSIONS_TTL_S
+            if (time.monotonic() - cached[0]) < ttl_s:
+                return cached[1]
 
         source = "openf1"
         try:
@@ -558,7 +626,9 @@ def create_app(
         quali_rounds: Optional[set] = None
         latest_done: Optional[int] = None
         # Both lookups are independent; run them concurrently to cut wall-clock time.
-        quali_task = asyncio.to_thread(rt.jolpica.get_qualifying_results, year)
+        quali_task = asyncio.to_thread(
+            _call_maybe_uncached, rt.jolpica.get_qualifying_results, year, use_cache=not refresh
+        )
         done_task = (
             asyncio.to_thread(rt.jolpica.get_latest_round_with_results, year)
             if source == "openf1"
@@ -575,6 +645,25 @@ def create_app(
             for s in sessions:
                 if int(s.get("round") or 0) > latest_done:
                     s["completed"] = False
+
+        # Fall back to OpenF1 Qualifying for any round where Jolpica has 0 QualifyingResults yet.
+        if source == "openf1":
+            missing_quali = quali_rounds is None or any(
+                int(s.get("round") or 0) not in quali_rounds for s in sessions
+            )
+            if missing_quali:
+                openf1_quali = await asyncio.to_thread(
+                    find_openf1_qualified_rounds,
+                    rt.openf1,
+                    year,
+                    exclude_rounds=quali_rounds or set(),
+                    schedule=sessions,
+                    use_cache=not refresh,
+                    require_results=False,
+                )
+                if openf1_quali:
+                    quali_rounds = (quali_rounds or set()) | openf1_quali
+
         # Qualifying can finish before the race, so expose that as its own flag.
         for s in sessions:
             if quali_rounds is None:
@@ -582,7 +671,11 @@ def create_app(
             else:
                 s["qualifying_completed"] = int(s.get("round") or 0) in quali_rounds
         payload = {"year": year, "count": len(sessions), "source": source, "sessions": sessions}
-        _SESSIONS_CACHE[year] = (time.monotonic(), payload)
+        has_pending_quali = year >= config.current_season() and any(
+            not s.get("qualifying_completed") for s in sessions
+        )
+        effective_ttl = _SESSIONS_PENDING_TTL_S if has_pending_quali else _SESSIONS_TTL_S
+        _SESSIONS_CACHE[cache_key] = (time.monotonic(), payload, effective_ttl)
         return payload
 
     @app.get("/api/race-results")
@@ -624,7 +717,9 @@ def create_app(
         season: Optional[int] = Query(default=None, ge=2018, le=2030),
     ) -> Dict[str, Any]:
         try:
-            return await asyncio.to_thread(get_pre_race_standings, rt.jolpica, season=season)
+            return await asyncio.to_thread(
+                get_pre_race_standings, rt.jolpica, season=season, openf1=rt.openf1
+            )
         except JolpicaError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -651,7 +746,9 @@ def create_app(
     async def api_predict_post_quali(body: Optional[PostQualiRequest] = None) -> Dict[str, Any]:
         req = body or PostQualiRequest()
         try:
-            packet = await asyncio.to_thread(rt.generate_post_quali, req.season, req.round)
+            packet = await asyncio.to_thread(
+                rt.generate_post_quali, req.season, req.round, refresh=req.refresh
+            )
         except (PredictionError, JolpicaError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await rt.broadcast(packet)

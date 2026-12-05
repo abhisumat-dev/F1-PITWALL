@@ -190,6 +190,9 @@ class OpenF1Client:
             except (TypeError, ValueError):
                 pass
             return config.OPENF1_SCHEDULE_TTL_S
+        # Meeting-scoped session_result (without session_key) grows across FP1..Race over a weekend.
+        if endpoint == "session_result" and params.get("session_key") is None:
+            return config.OPENF1_SCHEDULE_TTL_S
         return None
 
     @staticmethod
@@ -221,8 +224,14 @@ class OpenF1Client:
             rows = self._load_file(path)
             if rows is None:
                 continue
-            # Empty answers may just mean "not published yet": expire quickly.
+            # Empty or partial classifications may mean "still publishing": expire quickly.
             if not rows and age > config.OPENF1_EMPTY_TTL_S:
+                continue
+            if (
+                stem.startswith(("session_result", "starting_grid"))
+                and 0 < len(rows) < 10
+                and age > config.OPENF1_EMPTY_TTL_S
+            ):
                 continue
             return rows
         return None
@@ -407,15 +416,18 @@ class OpenF1Client:
         year: Optional[int] = None,
         meeting_key: Optional[int] = None,
         include_cancelled: bool = False,
+        *,
+        use_cache: bool = True,
     ) -> List[Dict[str, Any]]:
-        rows = self.get("meetings", {"year": year, "meeting_key": meeting_key})
+        kw: Dict[str, Any] = {} if use_cache else {"use_cache": False}
+        rows = self.get("meetings", {"year": year, "meeting_key": meeting_key}, **kw)
         if not include_cancelled:
             rows = [m for m in rows if not _truthy(m.get("is_cancelled", False))]
         return sorted(rows, key=lambda m: str(m.get("date_start", "")))
 
-    def list_races(self, year: int) -> List[Dict[str, Any]]:
+    def list_races(self, year: int, *, use_cache: bool = True) -> List[Dict[str, Any]]:
         """Non-cancelled Grand Prix meetings of ``year`` (testing excluded)."""
-        meetings = self.get_meetings(year=year)
+        meetings = self.get_meetings(year=year, use_cache=use_cache)
         return [
             m
             for m in meetings
@@ -431,7 +443,9 @@ class OpenF1Client:
         year: Optional[int] = None,
         session_name: Optional[str] = None,
         session_type: Optional[str] = None,
+        use_cache: bool = True,
     ) -> List[Dict[str, Any]]:
+        kw: Dict[str, Any] = {} if use_cache else {"use_cache": False}
         rows = self.get(
             "sessions",
             {
@@ -441,35 +455,39 @@ class OpenF1Client:
                 "session_name": session_name,
                 "session_type": session_type,
             },
+            **kw,
         )
         return sorted(rows, key=lambda s: str(s.get("date_start", "")))
 
-    def get_race_session(self, meeting_key: int) -> Optional[Dict[str, Any]]:
-        sessions = self.get_sessions(meeting_key=meeting_key, session_name="Race")
+    def get_race_session(self, meeting_key: int, *, use_cache: bool = True) -> Optional[Dict[str, Any]]:
+        sessions = self.get_sessions(meeting_key=meeting_key, session_name="Race", use_cache=use_cache)
+        sessions = [s for s in sessions if str(s.get("session_name") or "").strip().lower() == "race"]
         return sessions[0] if sessions else None
 
-    def get_qualifying_session(self, meeting_key: int) -> Optional[Dict[str, Any]]:
-        sessions = self.get_sessions(meeting_key=meeting_key, session_name="Qualifying")
+    def get_qualifying_session(self, meeting_key: int, *, use_cache: bool = True) -> Optional[Dict[str, Any]]:
+        sessions = self.get_sessions(meeting_key=meeting_key, session_name="Qualifying", use_cache=use_cache)
+        sessions = [s for s in sessions if str(s.get("session_name") or "").strip().lower() == "qualifying"]
         return sessions[0] if sessions else None
 
     # ------------------------------------------------------------------ #
     # Session-scoped endpoints
     # ------------------------------------------------------------------ #
     def _by_session(
-        self, endpoint: str, session_key: int, **filters: Any
+        self, endpoint: str, session_key: int, *, use_cache: bool = True, **filters: Any
     ) -> List[Dict[str, Any]]:
         params: Dict[str, Any] = {"session_key": session_key}
         params.update(filters)
-        return self.get(endpoint, params)
+        kw: Dict[str, Any] = {} if use_cache else {"use_cache": False}
+        return self.get(endpoint, params, **kw)
 
-    def get_drivers(self, session_key: int) -> List[Dict[str, Any]]:
-        return self._by_session("drivers", session_key)
+    def get_drivers(self, session_key: int, *, use_cache: bool = True) -> List[Dict[str, Any]]:
+        return self._by_session("drivers", session_key, use_cache=use_cache)
 
-    def get_starting_grid(self, session_key: int) -> List[Dict[str, Any]]:
-        return self._by_session("starting_grid", session_key)
+    def get_starting_grid(self, session_key: int, *, use_cache: bool = True) -> List[Dict[str, Any]]:
+        return self._by_session("starting_grid", session_key, use_cache=use_cache)
 
-    def get_session_result(self, session_key: int) -> List[Dict[str, Any]]:
-        return self._by_session("session_result", session_key)
+    def get_session_result(self, session_key: int, *, use_cache: bool = True) -> List[Dict[str, Any]]:
+        return self._by_session("session_result", session_key, use_cache=use_cache)
 
     def get_laps(self, session_key: int, driver_number: Optional[int] = None) -> List[Dict[str, Any]]:
         return self._by_session("laps", session_key, driver_number=driver_number)

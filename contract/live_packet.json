@@ -532,7 +532,7 @@
         "circuit": { "$ref": "#/$defs/Circuit" },
         "grid_source": {
           "type": "string",
-          "enum": ["jolpica_qualifying", "openf1_starting_grid", "jolpica_results"]
+          "enum": ["jolpica_qualifying", "openf1_qualifying", "openf1_starting_grid", "jolpica_results"]
         },
         "predictions": { "$ref": "#/$defs/PostQualiPredictionBlock" }
       }

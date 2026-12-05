@@ -99,10 +99,12 @@ class JolpicaClient:
     # Caching
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _default_ttl(season: Optional[int]) -> Optional[float]:
+    def _default_ttl(season: Optional[int], endpoint: Optional[str] = None) -> Optional[float]:
         """``None`` means "cache forever" (completed seasons)."""
         if season is not None and int(season) < config.current_season():
             return None
+        if endpoint and "qualifying" in endpoint.lower():
+            return config.JOLPICA_QUALIFYING_TTL_S
         return config.JOLPICA_CURRENT_SEASON_TTL_S
 
     def _cache_path(self, endpoint: str, params: Mapping[str, Any]) -> Path:
@@ -200,6 +202,7 @@ class JolpicaClient:
         *,
         season: Optional[int] = None,
         ttl_s: Any = _UNSET,
+        use_cache: bool = True,
     ) -> Dict[str, Any]:
         """GET an Ergast-style endpoint and return its ``MRData`` object."""
         endpoint = endpoint.strip("/")
@@ -207,12 +210,13 @@ class JolpicaClient:
             endpoint += ".json"
         query = dict(params or {})
         if ttl_s is _UNSET:
-            ttl_s = self._default_ttl(season)
+            ttl_s = self._default_ttl(season, endpoint=endpoint)
 
         cache_path = self._cache_path(endpoint, query)
-        cached = self._read_cache(cache_path, ttl_s)
-        if cached is not None:
-            return cached
+        if use_cache:
+            cached = self._read_cache(cache_path, ttl_s)
+            if cached is not None:
+                return cached
 
         payload = self._http_get(f"{self.base_url}/{endpoint}", query)
         mrdata = payload.get("MRData")
@@ -224,7 +228,7 @@ class JolpicaClient:
         return mrdata
 
     def _paginated_races(
-        self, endpoint: str, list_key: str, season: int
+        self, endpoint: str, list_key: str, season: int, *, use_cache: bool = True
     ) -> List[Dict[str, Any]]:
         """Fetch every page of a season-level endpoint and merge by round.
 
@@ -233,11 +237,13 @@ class JolpicaClient:
         """
         merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
         offset = 0
+        extra_kw: Dict[str, Any] = {} if use_cache else {"use_cache": False}
         while True:
             mrdata = self.get(
                 endpoint,
                 {"limit": self.PAGE_LIMIT, "offset": offset},
                 season=season,
+                **extra_kw,
             )
             races = mrdata.get("RaceTable", {}).get("Races", [])
             total = int(mrdata.get("total", 0) or 0)
@@ -252,37 +258,44 @@ class JolpicaClient:
                 break
         return sorted(merged.values(), key=lambda race: int(race["round"]))
 
-    def get_schedule(self, season: int) -> List[Dict[str, Any]]:
+    def get_schedule(self, season: int, *, use_cache: bool = True) -> List[Dict[str, Any]]:
         """Race calendar for a season (each race has ``Circuit`` and ``date``)."""
-        mrdata = self.get(f"{season}", {"limit": self.PAGE_LIMIT}, season=season)
+        extra_kw: Dict[str, Any] = {} if use_cache else {"use_cache": False}
+        mrdata = self.get(f"{season}", {"limit": self.PAGE_LIMIT}, season=season, **extra_kw)
         races = mrdata.get("RaceTable", {}).get("Races", [])
         return sorted(races, key=lambda race: int(race["round"]))
 
     def get_race_results(
-        self, season: int, round_number: Optional[int] = None
+        self, season: int, round_number: Optional[int] = None, *, use_cache: bool = True
     ) -> List[Dict[str, Any]]:
         """Race results; each returned race carries a ``Results`` list."""
+        extra_kw: Dict[str, Any] = {} if use_cache else {"use_cache": False}
         if round_number is not None:
             mrdata = self.get(
                 f"{season}/{round_number}/results",
                 {"limit": self.PAGE_LIMIT},
                 season=season,
+                **extra_kw,
             )
             return mrdata.get("RaceTable", {}).get("Races", [])
-        return self._paginated_races(f"{season}/results", "Results", season)
+        return self._paginated_races(f"{season}/results", "Results", season, use_cache=use_cache)
 
     def get_qualifying_results(
-        self, season: int, round_number: Optional[int] = None
+        self, season: int, round_number: Optional[int] = None, *, use_cache: bool = True
     ) -> List[Dict[str, Any]]:
         """Qualifying results; each race carries a ``QualifyingResults`` list."""
+        extra_kw: Dict[str, Any] = {} if use_cache else {"use_cache": False}
         if round_number is not None:
             mrdata = self.get(
                 f"{season}/{round_number}/qualifying",
                 {"limit": self.PAGE_LIMIT},
                 season=season,
+                **extra_kw,
             )
             return mrdata.get("RaceTable", {}).get("Races", [])
-        return self._paginated_races(f"{season}/qualifying", "QualifyingResults", season)
+        return self._paginated_races(
+            f"{season}/qualifying", "QualifyingResults", season, use_cache=use_cache
+        )
 
     def get_race(self, season: int, round_number: int) -> Optional[Dict[str, Any]]:
         """Schedule entry for one round, or ``None`` if it does not exist."""
